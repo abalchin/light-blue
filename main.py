@@ -6,7 +6,7 @@ from functools import cache
 import pygame
 
 from board import STARTING_FEN, Board
-from console import poll_debug_request, start_console
+from console import poll_debug_request, shutdown_console, start_console
 from piece import Piece
 
 # --- Configuration -----------------------------------------------------------
@@ -279,4 +279,15 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    exit_code = 0
+    try:
+        main()
+    except KeyboardInterrupt:  # Ctrl-C in the terminal
+        exit_code = 130
+    except Exception:
+        import traceback
+
+        traceback.print_exc()  # show the crash, then still exit cleanly
+        exit_code = 1
+    finally:
+        shutdown_console(exit_code)  # stop the console and restore the terminal

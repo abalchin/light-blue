@@ -21,6 +21,11 @@ import sys
 import threading
 import time
 
+try:
+    import termios  # Unix only: used to restore the terminal on exit
+except ImportError:
+    termios = None
+
 from board import STARTING_FEN, Board
 from piece import Piece
 
@@ -281,9 +286,19 @@ def _run(namespace: dict) -> None:
     _Console(locals=namespace).interact(banner=HELP, exitmsg="Console closed.")
 
 
+_saved_terminal = None  # terminal settings from before the console started
+
+
 def start_console(board: Board) -> None:
-    """Start the console in a background thread. It ends when the window closes."""
-    global _console_thread
+    """Start the console in a background thread. Call shutdown_console() on exit."""
+    global _console_thread, _saved_terminal
+    # Remember the terminal's normal settings: readline changes them while it
+    # waits for input, and only puts them back when a line is entered.
+    if termios and sys.stdin.isatty():
+        try:
+            _saved_terminal = termios.tcgetattr(sys.stdin.fileno())
+        except termios.error:
+            _saved_terminal = None
     # Route breakpoint() through the console, unless disabled (PYTHONBREAKPOINT=0)
     if os.environ.get("PYTHONBREAKPOINT") != "0":
         sys.breakpointhook = _breakpointhook
@@ -291,3 +306,29 @@ def start_console(board: Board) -> None:
         target=_run, args=(make_namespace(board),), daemon=True
     )
     _console_thread.start()
+
+
+def shutdown_console(exit_code: int = 0) -> None:
+    """End the program cleanly when the game window closes.
+
+    If the console is still waiting at >>>, its thread is blocked reading the
+    terminal and can't be interrupted. A normal interpreter exit would then
+    hang (it waits for that read to finish), leaving the terminal in
+    readline's no-echo mode. So instead: restore the terminal settings saved
+    at startup and end the process immediately.
+
+    Does nothing if the console was never started or was already closed with
+    Ctrl-D; the program then exits normally.
+    """
+    if _console_thread is None or not _console_thread.is_alive():
+        return
+    if _saved_terminal is not None:
+        try:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, _saved_terminal)
+        except termios.error:
+            pass
+    reason = "game window was closed" if exit_code == 0 else "game stopped"
+    print(f"\nConsole closed ({reason}).")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(exit_code)  # skip interpreter shutdown, which would wait on the console thread
