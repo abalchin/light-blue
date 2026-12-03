@@ -1,0 +1,293 @@
+"""Live debug console.
+
+Runs a Python prompt in the terminal that launched the game, sharing the same
+Board object the window draws. Anything you change shows up on screen
+immediately. See CONSOLE.md for the full reference, or type commands() at
+the prompt.
+
+Debugging with pdb
+------------------
+The console thread is the only thing that reads the terminal. When the game
+thread stops in pdb (via debug() or a breakpoint() in the code), the console
+forwards each line you type to pdb instead of running it, and hands the prompt
+back to >>> once pdb continues. This avoids two readers fighting over stdin.
+"""
+
+import code
+import os
+import pdb
+import queue
+import sys
+import threading
+import time
+
+from board import STARTING_FEN, Board
+from piece import Piece
+
+HELP = """
+Chess debug console
+-------------------
+Squares can be given as coordinates ("e4") or indices (0 = a1 ... 63 = h8).
+Pieces can be given as letters ("Q" = white queen, "n" = black knight)
+or as numbers (Piece.WHITE | Piece.QUEEN).
+
+  place(square, piece)   put a piece on a square        place("e4", "Q")
+  remove(square)         empty a square                 remove("e4")
+  clear()                empty the whole board
+  show()                 print the board as letters
+  show(raw=True)         print the board as stored numbers
+  info(square)           details of one square          info("e4")
+  fen()                  print the current position as a FEN string
+  fen("<FEN>")           set the board to a FEN position
+  start()                reset to the standard starting position
+  debug()                pause the game loop in pdb (l, n, s, p, c ...)
+  pm()                   post-mortem pdb on the last console error
+  commands()             print this help
+
+breakpoint() anywhere in the game code also stops in pdb here.
+In pdb, c (or q / Ctrl-D) resumes the game and returns to >>>.
+
+Also available: board, Piece, Board, STARTING_FEN  (e.g. board.squares, board["e4"])
+Ctrl-D at >>> closes the console; the game window keeps running.
+"""
+
+# How long the console waits after pdb resumes before showing >>> again.
+# Covers the gap between two pdb stops when stepping with n / s.
+_SETTLE_SECONDS = 0.3
+
+
+# --- pdb plumbing ------------------------------------------------------------
+class _DebuggerLink:
+    """Shared state between the game thread's pdb and the console thread."""
+
+    def __init__(self) -> None:
+        self.lines: queue.Queue[str] = queue.Queue()
+        self.waiting = threading.Event()  # pdb is blocked waiting for a line
+        self.stopped = threading.Event()  # pdb is in an interaction (game frozen)
+        self.pause_requested = threading.Event()  # set by debug()
+        self.at_prompt = False  # console is showing ">>> " and waiting for input
+
+    # pdb calls readline() on this object for each command
+    def readline(self) -> str:
+        self.waiting.set()
+        try:
+            return self.lines.get()
+        finally:
+            self.waiting.clear()
+
+
+_link = _DebuggerLink()
+_console_thread: threading.Thread | None = None
+
+
+class _GamePdb(pdb.Pdb):
+    """pdb that reads its commands from the console and never kills the game."""
+
+    def __init__(self) -> None:
+        # settrace backend traces only the thread that calls set_trace
+        super().__init__(stdin=_link, nosigint=True, backend="settrace")
+        self.prompt = "(Pdb) "
+
+    def interaction(self, frame, tb_or_exc, *args, **kwargs):
+        _link.stopped.set()
+        if _link.at_prompt:
+            print()  # move off the ">>> " prompt left on the line
+        try:
+            return super().interaction(frame, tb_or_exc, *args, **kwargs)
+        finally:
+            _link.stopped.clear()
+
+    # q / exit / Ctrl-D would normally raise BdbQuit and crash the game:
+    # resume instead.
+    def do_quit(self, arg):
+        self.message("(resuming game - close the window to exit)")
+        self.clear_all_breaks()
+        return self.do_continue(arg)
+
+    do_q = do_exit = do_EOF = do_quit
+
+
+def _in_console_thread() -> bool:
+    return threading.current_thread() is _console_thread
+
+
+def _set_trace(frame) -> None:
+    if _in_console_thread():
+        # Called from code run at >>>: the console thread reads stdin itself,
+        # so ordinary pdb works (and routing through the console would deadlock).
+        pdb.Pdb(backend="settrace").set_trace(frame)
+    else:
+        _GamePdb().set_trace(frame)
+
+
+def _breakpointhook(*args, **kwargs) -> None:
+    _set_trace(sys._getframe(1))
+
+
+def poll_debug_request() -> None:
+    """Call once per frame from the game loop. Stops in pdb there if debug() was used."""
+    if _link.pause_requested.is_set():
+        _link.pause_requested.clear()
+        _GamePdb().set_trace(sys._getframe(1))  # stop in the caller (the game loop)
+
+
+# --- Console -----------------------------------------------------------------
+class _Console(code.InteractiveConsole):
+    def raw_input(self, prompt: str = "") -> str:
+        while True:
+            if _link.waiting.is_set():
+                # pdb has printed "(Pdb) " and wants a command
+                self._feed_pdb(lambda: input())
+                continue
+
+            _link.at_prompt = True
+            try:
+                line = input(prompt)
+            except EOFError:
+                if _link.waiting.is_set():  # Ctrl-D meant for pdb
+                    self._feed_pdb(lambda: "EOF")
+                    continue
+                raise
+            finally:
+                _link.at_prompt = False
+
+            if _link.waiting.is_set():
+                # A breakpoint was hit while we sat at ">>> ": the line is for pdb
+                self._feed_pdb(lambda: line)
+                continue
+            return line
+
+    def _feed_pdb(self, get_line) -> None:
+        try:
+            line = get_line()
+        except EOFError:
+            line = "EOF"
+        except KeyboardInterrupt:
+            print()
+            line = ""
+        # Clear before handing over, so we never mistake pdb's previous
+        # request for a new one (that would swallow the next >>> line).
+        _link.waiting.clear()
+        _link.lines.put(line)
+        self._settle()
+
+    @staticmethod
+    def _settle() -> None:
+        """Wait until pdb asks for its next line, or has clearly let the game run on."""
+        _link.waiting.wait(0.05)  # let pdb pick the line up
+        idle_since = None
+        while not _link.waiting.is_set():
+            if _link.stopped.is_set():
+                idle_since = None
+            else:
+                idle_since = idle_since or time.monotonic()
+                if time.monotonic() - idle_since > _SETTLE_SECONDS:
+                    return
+            time.sleep(0.01)
+
+
+# --- Shortcut commands -------------------------------------------------------
+def _piece_value(piece: int | str) -> int:
+    return Piece.from_symbol(piece) if isinstance(piece, str) else piece
+
+
+def make_namespace(board: Board) -> dict:
+    """Build the set of names available at the console prompt."""
+
+    def place(square: int | str, piece: int | str) -> None:
+        """Put a piece on a square: place("e4", "Q") or place(28, Piece.WHITE | Piece.QUEEN)."""
+        board[square] = _piece_value(piece)
+
+    def remove(square: int | str) -> None:
+        """Empty a square: remove("e4")."""
+        board[square] = Piece.NONE
+
+    def clear() -> None:
+        """Empty every square."""
+        board.squares[:] = [Piece.NONE] * 64
+
+    def show(raw: bool = False) -> None:
+        """Print the board with rank 8 at the top. raw=True prints the stored numbers."""
+        width = 3 if raw else 2
+        for rank in range(7, -1, -1):
+            cells = []
+            for file in range(8):
+                piece = board[Board.index(file, rank)]
+                cells.append(str(piece) if raw else Piece.symbol(piece))
+            print(f"{rank + 1} " + "".join(c.rjust(width) for c in cells))
+        print("  " + "".join(f.rjust(width) for f in "abcdefgh"))
+
+    def info(square: int | str) -> None:
+        """Print everything about one square: info("e4")."""
+        index = Board.to_index(square)
+        piece = board[index]
+        print(f"square  {Board.square_name(index)} (index {index})")
+        print(f"value   {piece}  (binary {piece:05b})")
+        print(f"piece   {Piece.name(piece)}")
+
+    def fen(fen_string: str | None = None) -> None:
+        """fen() prints the position as FEN; fen("<FEN>") sets the board to it."""
+        if fen_string is not None:
+            board.load_fen(fen_string)
+        print(board.to_fen())
+
+    def start() -> None:
+        """Reset the board to the standard starting position."""
+        board.load_fen(STARTING_FEN)
+
+    def debug() -> None:
+        """Pause the game loop in pdb. Use l, n, s, p ..., and c to resume."""
+        _link.pause_requested.set()
+        print("Pausing the game loop...")
+        # Wait for pdb to take over so the next prompt is "(Pdb)", not ">>>"
+        if not _link.waiting.wait(2):
+            print("Game loop did not respond (is poll_debug_request() in the loop?)")
+
+    def pm() -> None:
+        """Post-mortem: open pdb where the last error at the console happened."""
+        exc = getattr(sys, "last_exc", None) or getattr(sys, "last_value", None)
+        if exc is None:
+            print("No error to inspect yet.")
+            return
+        pdb.post_mortem(exc)
+
+    def commands() -> None:
+        """Print the console help."""
+        print(HELP)
+
+    return {
+        "board": board,
+        "Piece": Piece,
+        "Board": Board,
+        "STARTING_FEN": STARTING_FEN,
+        "place": place,
+        "remove": remove,
+        "clear": clear,
+        "show": show,
+        "info": info,
+        "fen": fen,
+        "start": start,
+        "debug": debug,
+        "pm": pm,
+        "commands": commands,
+    }
+
+
+def _run(namespace: dict) -> None:
+    try:
+        import readline  # noqa: F401  (arrow keys + history at the prompt)
+    except ImportError:
+        pass
+    _Console(locals=namespace).interact(banner=HELP, exitmsg="Console closed.")
+
+
+def start_console(board: Board) -> None:
+    """Start the console in a background thread. It ends when the window closes."""
+    global _console_thread
+    # Route breakpoint() through the console, unless disabled (PYTHONBREAKPOINT=0)
+    if os.environ.get("PYTHONBREAKPOINT") != "0":
+        sys.breakpointhook = _breakpointhook
+    _console_thread = threading.Thread(
+        target=_run, args=(make_namespace(board),), daemon=True
+    )
+    _console_thread.start()
