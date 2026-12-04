@@ -1,7 +1,8 @@
 # Chess
 
 A desktop chess board written in Python with pygame, for playing chess against
-yourself on one computer. There is no online play, multiplayer or engine.
+yourself on one computer, and for developing chess engines to play against.
+There is no online play or multiplayer.
 
 **Current state:** the window draws a board, coordinates and pieces from an
 internal 64-square array, starting in the standard position. Positions can be
@@ -10,7 +11,8 @@ live Python console in the terminal, which also supports full `pdb` debugging
 of the running game. Pieces are moved by dragging them with the mouse, and the
 full rules of chess are enforced: legal moves only, turns, castling, en passant,
 promotion, check, checkmate and the standard draws. Allowed moves are shown as
-faded circles while a piece is held.
+faded circles while a piece is held. Either side can be handed to a chess
+engine from the `engines/` folder; writing a new engine means adding one file.
 
 ---
 
@@ -20,6 +22,7 @@ faded circles while a piece is held.
 - [Running](#running)
 - [Project layout](#project-layout)
 - [How the board is represented](#how-the-board-is-represented)
+- [Chess engines](#chess-engines)
 - [The window](#the-window)
 - [The debug console](#the-debug-console)
 - [Configuration](#configuration)
@@ -61,6 +64,15 @@ python main.py
 - A window opens with the board. Close it or press **Esc** to quit.
 - The terminal shows a `>>>` prompt: the [debug console](#the-debug-console).
 
+To play against an engine, or watch engines play each other, name them when
+starting (each side is a human unless given an engine):
+
+```bash
+python main.py --black random_engine                        # you play White
+python main.py --white random_engine --black random_engine  # engine v engine
+python main.py --help                                       # lists the engines
+```
+
 ### Controls
 
 | Action | Effect |
@@ -96,6 +108,9 @@ Chess/
 ├── piece.py        Piece encoding, Move, and the rules: legal move generation
 ├── board.py        Board: the 64-number array, game state, FEN, make/unmake, results
 ├── console.py      Live Python console + pdb integration (runs in a thread)
+├── players.py      Human or engine per side; loads and runs engines; headless matches
+├── engines/        One file per chess engine
+│   └── random_engine.py   Plays random legal moves; the annotated template
 ├── PieceImages/    12 SVG piece images, named "<Colour> <Type>.svg"
 ├── CONSOLE.md      Full reference for the console and pdb debugging
 ├── README.md       This file
@@ -104,7 +119,9 @@ Chess/
 
 Dependencies between modules: `piece` has none at runtime (it refers to
 `Board` for type hints only), `board` imports `piece`,
-`console` imports `board` and `piece`, and `main` imports all three.
+`players` imports `board` and `piece` (and loads engines), `console` imports
+`board`, `piece` and `players`, and `main` imports all of them. Engines import
+`board` and `piece` only.
 The board model (`piece.py`, `board.py`) has no pygame dependency.
 
 ## How the board is represented
@@ -302,6 +319,75 @@ Run it from the console with `perft(3)`, or in code with
 - After a double pawn push, the en passant square is always set, even if no
   enemy pawn can capture. This matches most chess software.
 
+## Chess engines
+
+### Writing an engine
+
+An engine is one file in `engines/` that defines a class called `Engine`:
+
+```python
+from board import Board
+from piece import Move
+
+class Engine:
+    name = "My Engine"                   # shown in the window and in match results
+
+    def choose_move(self, board: Board) -> Move:
+        return board.legal_moves()[0]    # your thinking goes here
+```
+
+To start a new engine, copy `engines/random_engine.py` to
+`engines/my_engine.py` and rewrite `choose_move`. That file is the annotated
+template: its header covers the full contract, everything the board offers an
+engine, how to try it, and how to debug it. Nothing else needs changing; every
+`.py` file in `engines/` (not starting with `_`) is found automatically.
+
+The rules an engine can rely on:
+
+- `choose_move` is only called on the engine's turn with the game not over, so
+  there's always at least one legal move.
+- The `board` it gets is a **private copy**, with move history, so it can
+  `make_move` / `unmake_move` freely while searching.
+- It must return one of `board.legal_moves()`. An illegal move or an error is
+  reported in the terminal. In the window that side goes back to a human; in a
+  headless match that engine loses the game.
+- `Engine()` is created with no arguments (give any parameters defaults).
+
+### Playing and testing engines
+
+| Where | How |
+|-------|-----|
+| Starting the game | `python main.py --white ENGINE --black ENGINE` |
+| Console, mid-game | `play("random_engine", "black")`, `human("black")`, `players()`, `engines()` |
+| Console, no window | `match("my_engine", "random_engine", games=20)`: alternates colours, prints each game and the score |
+| Code | `from players import play_game, match, load_engine` |
+
+- **Edits take effect without restarting:** `play()` and `match()` re-read the
+  engine's file each time.
+- **Engines think in a background thread,** so the window stays responsive. Each
+  engine move is shown no sooner than `ENGINE_MIN_MOVE_TIME` (0.4 s, in
+  `players.py`) after its turn starts, so fast engines stay watchable.
+- **Ctrl+Z** (or `undo()`) against an engine takes back moves until it's your
+  turn again, so the engine's reply is undone along with yours.
+- **Debugging:** `print()` goes to the terminal, and `breakpoint()` inside
+  `choose_move` stops in pdb at the console with the engine's variables. `c`
+  lets it carry on.
+
+```
+>>> match("random_engine", "random_engine", games=4)
+game   1: Random (random_engine) #1 vs Random (random_engine) #2: 1/2-1/2 threefold repetition, 370 plies
+game   2: Random (random_engine) #2 vs Random (random_engine) #1: 1/2-1/2 stalemate, 307 plies
+...
+4 games in 0.1s
+  Random (random_engine) #1: 2 / 4
+  Random (random_engine) #2: 2 / 4
+  endings: fifty-move rule 1, stalemate 2, threefold repetition 1
+```
+
+`play_game(white, black)` plays one game between two engine objects and returns
+`(result, board)`, with the full `board.move_history`. `match(..., max_moves=N)`
+calls a game a draw after N full moves, for engines that wander.
+
 ## The window
 
 `main.py` draws, in order, every frame:
@@ -413,6 +499,8 @@ Done:
       threefold repetition, insufficient material
 - [x] Move hints (faded circles), last-move and check highlights, status line
 - [x] Undo (Ctrl+Z / `undo()`)
+- [x] Engine framework: one file per engine in `engines/`, human/engine per side,
+      background thinking, headless matches; random-move engine as the template
 
 Next, roughly in order:
 
@@ -420,3 +508,5 @@ Next, roughly in order:
 - [ ] Move list panel in standard notation (e.g. "Nf3", "O-O", "exd6 e.p.")
 - [ ] Redo, flip board, new game button
 - [ ] Sounds for moves, captures and check
+- [ ] Engines: material evaluation → minimax / alpha-beta search → move ordering,
+      piece-square tables, iterative deepening with a time limit

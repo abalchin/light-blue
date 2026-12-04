@@ -8,6 +8,7 @@ import pygame
 from board import STARTING_FEN, Board
 from console import poll_debug_request, shutdown_console, start_console
 from piece import Move, Piece
+from players import EngineRunner, Players, available_engines, take_back
 
 # --- Configuration -----------------------------------------------------------
 BOARD_SIZE = 8
@@ -49,6 +50,9 @@ PROMOTION_CHOICES = (Piece.QUEEN, Piece.KNIGHT, Piece.ROOK, Piece.BISHOP)
 # Status line above the board
 STATUS_COLOR = (215, 217, 222)
 STATUS_FONT_SIZE = max(16, SQUARE_SIZE // 4)
+
+# Player labels to the right of the board ("Black · Random", "White · Human")
+PLAYER_LABEL_COLOR = (180, 182, 188)
 
 # Turn indicator: a small circle in the side to move's colour, outside the
 # board's top-right corner
@@ -181,19 +185,20 @@ class Drag:
         return square_at(self.centre(mouse))
 
 
-def can_pick_up(board: Board, square: int | None) -> bool:
-    """Only the side to move's pieces can be picked up."""
+def can_pick_up(board: Board, players: Players, square: int | None) -> bool:
+    """Only the side to move's pieces can be picked up, and only by a human."""
     return (
         square is not None
         and board[square] != Piece.NONE
         and Piece.is_colour(board[square], board.side_to_move)
+        and players.is_human(board.side_to_move)
     )
 
 
-def start_drag(board: Board, mouse: tuple[int, int]) -> Drag | None:
-    """Pick up the piece under the mouse, if it belongs to the side to move."""
+def start_drag(board: Board, players: Players, mouse: tuple[int, int]) -> Drag | None:
+    """Pick up the piece under the mouse, if a human may move it."""
     square = square_at(mouse)
-    if not can_pick_up(board, square):
+    if not can_pick_up(board, players, square):
         return None
     return Drag(board[square], square, mouse, board.moves_from(square))
 
@@ -357,6 +362,18 @@ def _turn_circle(colour: int) -> pygame.Surface:
     return surface
 
 
+def draw_player_labels(screen: pygame.Surface, players: Players, font: pygame.font.Font) -> None:
+    """Who plays each side, to the right of the board: Black by its top row,
+    White by its bottom row."""
+    ox, oy = BOARD_ORIGIN
+    x = ox + BOARD_PX + BORDER_WIDTH + TURN_GAP
+    for colour, row in ((Piece.BLACK, 0), (Piece.WHITE, BOARD_SIZE - 1)):
+        name = "White" if colour == Piece.WHITE else "Black"
+        text = font.render(f"{name} \u00b7 {players.label(colour)}", True, PLAYER_LABEL_COLOR)
+        y = oy + row * SQUARE_SIZE + SQUARE_SIZE // 2
+        screen.blit(text, text.get_rect(midleft=(x, y)))
+
+
 def draw_held_piece(screen: pygame.Surface, drag: Drag, mouse: tuple[int, int]) -> None:
     """Draw the held piece following the mouse, on top of everything else."""
     image = _piece_image(drag.piece)
@@ -366,10 +383,10 @@ def draw_held_piece(screen: pygame.Surface, drag: Drag, mouse: tuple[int, int]) 
 _cursor = None  # the system cursor currently shown
 
 
-def update_cursor(board: Board, drag: Drag | None, mouse: tuple[int, int]) -> None:
+def update_cursor(board: Board, players: Players, drag: Drag | None, mouse: tuple[int, int]) -> None:
     """Hand cursor over pieces and while dragging; normal arrow elsewhere."""
     square = square_at(mouse)
-    over_piece = can_pick_up(board, square)
+    over_piece = can_pick_up(board, players, square)
     wanted = pygame.SYSTEM_CURSOR_HAND if drag or over_piece else pygame.SYSTEM_CURSOR_ARROW
     global _cursor
     if wanted != _cursor:  # only call into SDL when it actually changes
@@ -397,7 +414,9 @@ def draw_coordinates(screen: pygame.Surface, font: pygame.font.Font) -> None:
         screen.blit(text, text.get_rect(center=center))
 
 
-def main() -> None:
+def main(white: str | None = None, black: str | None = None) -> None:
+    """Run the game. `white` / `black` name an engine in engines/ to play that
+    side; None (the default) means a human plays it with the mouse."""
 
     pygame.init()
     screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
@@ -407,7 +426,13 @@ def main() -> None:
 
     board = Board()
     board.load_fen(STARTING_FEN)
-    start_console(board)  # live Python prompt in the terminal (see CONSOLE.md)
+
+    players = Players()
+    players.set(Piece.WHITE, white)
+    players.set(Piece.BLACK, black)
+    engine_runner = EngineRunner()  # thinks for engine players in the background
+
+    start_console(board, players)  # live Python prompt in the terminal (see CONSOLE.md)
 
     status_font = pygame.font.SysFont("dejavusans,arial,helvetica", STATUS_FONT_SIZE)
 
@@ -427,7 +452,7 @@ def main() -> None:
                     running = False
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_z and event.mod & pygame.KMOD_CTRL:
                 drag = promotion = None
-                board.unmake_move()  # Ctrl+Z: take back the last move
+                take_back(board, players)  # Ctrl+Z: back to the last human turn
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_LEFT:
                 if promotion:
                     move = promotion.choice_at(event.pos)
@@ -435,7 +460,7 @@ def main() -> None:
                         board.make_move(move)
                     promotion = None  # clicking anywhere else cancels
                 else:
-                    drag = start_drag(board, event.pos)
+                    drag = start_drag(board, players, event.pos)
             elif event.type == pygame.MOUSEBUTTONUP and event.button == pygame.BUTTON_LEFT:
                 if drag:
                     promotion = finish_drag(board, drag, event.pos)
@@ -445,14 +470,19 @@ def main() -> None:
             elif event.type == pygame.WINDOWFOCUSLOST:
                 drag = None  # e.g. alt-tab mid-drag: don't leave a piece stuck to the mouse
 
+        engine_move = engine_runner.update(board, players)  # None until an engine is ready
+        if engine_move:
+            board.make_move(engine_move)
+
         mouse = pygame.mouse.get_pos()
-        update_cursor(board, drag, mouse)
+        update_cursor(board, players, drag, mouse)
 
         draw_background(screen)
         draw_board(screen)
         draw_coordinates(screen, font)
         draw_status(screen, board, status_font)
         draw_turn_indicator(screen, board)
+        draw_player_labels(screen, players, font)
         draw_game_highlights(screen, board)
         if drag:
             draw_drag_highlights(screen, drag, mouse)
@@ -468,10 +498,24 @@ def main() -> None:
     pygame.quit()
 
 
+def parse_args():
+    import argparse
+
+    engines = available_engines()
+    parser = argparse.ArgumentParser(
+        description="Chess board. Each side is played by a human (mouse) unless an engine is given.",
+        epilog="engines available: " + (", ".join(engines) or "none") + "  (files in engines/)",
+    )
+    parser.add_argument("--white", metavar="ENGINE", choices=engines, help="engine to play White")
+    parser.add_argument("--black", metavar="ENGINE", choices=engines, help="engine to play Black")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
     exit_code = 0
     try:
-        main()
+        main(white=args.white, black=args.black)
     except KeyboardInterrupt:  # Ctrl-C in the terminal
         exit_code = 130
     except Exception:

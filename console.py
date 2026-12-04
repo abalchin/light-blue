@@ -28,6 +28,7 @@ except ImportError:
 
 from board import STARTING_FEN, Board
 from piece import Piece, perft
+from players import Players, available_engines, colour_name, match, parse_colour, take_back
 
 HELP = """
 Chess debug console
@@ -48,8 +49,15 @@ or as numbers (Piece.WHITE | Piece.QUEEN).
   moves()                all legal moves for the side to move
   moves(square)          legal moves of one piece            moves("g1")
   move("e2e4")           play a move (UCI; "e7e8n" promotes)
-  undo()                 take back the last move
+  undo()                 take back the last move (to your turn, vs an engine)
   status()               side to move, check, game result
+
+Engines (files in engines/):
+  engines()              list the engines
+  play(engine, colour)   let an engine play a side       play("random_engine", "black")
+  human(colour)          play a side yourself again        human("black")
+  players()              show who plays each side
+  match(a, b, games=10)  engine v engine without the window
   debug()                pause the game loop in pdb (l, n, s, p, c ...)
   pm()                   post-mortem pdb on the last console error
   commands()             print this help
@@ -201,7 +209,7 @@ def _piece_value(piece: int | str) -> int:
     return Piece.from_symbol(piece) if isinstance(piece, str) else piece
 
 
-def make_namespace(board: Board) -> dict:
+def make_namespace(board: Board, players: Players) -> dict:
     """Build the set of names available at the console prompt."""
 
     def place(square: int | str, piece: int | str) -> None:
@@ -264,9 +272,11 @@ def make_namespace(board: Board) -> dict:
         board.make_move(found)
 
     def undo() -> None:
-        """Take back the last move."""
-        taken = board.unmake_move()
-        print(f"took back {taken.uci()}" if taken else "no moves to take back")
+        """Take back the last move (and the engine's reply, when playing an engine)."""
+        before = len(board.move_history)
+        take_back(board, players)
+        taken = before - len(board.move_history)
+        print(f"took back {taken} move(s)" if taken else "no moves to take back")
 
     def status() -> None:
         """Print whose turn it is, check, and the game result."""
@@ -276,6 +286,28 @@ def make_namespace(board: Board) -> dict:
         print(f"legal moves: {len(board.legal_moves())}")
         if board.move_history:
             print("moves played:", " ".join(m.uci() for m in board.move_history))
+
+    def engines() -> None:
+        """List the engines in the engines/ folder."""
+        names = available_engines()
+        print("engines:", ", ".join(names) if names else "none (add a .py file to engines/)")
+
+    def play(engine: str, colour: str) -> None:
+        """Let an engine play a side: play("random_engine", "black").
+        Re-reads the engine's file, so edits take effect immediately."""
+        players.set(colour, engine)
+        side = colour_name(parse_colour(colour))
+        print(f"{side} is now played by {players.label(parse_colour(colour))}")
+
+    def human(colour: str) -> None:
+        """Play a side yourself again: human("black")."""
+        players.set(colour, None)
+        print(f"{colour_name(parse_colour(colour))} is now played by a human")
+
+    def show_players() -> None:
+        """Show who plays each side."""
+        for colour in (Piece.WHITE, Piece.BLACK):
+            print(f"{colour_name(colour)}: {players.label(colour)}")
 
     def debug() -> None:
         """Pause the game loop in pdb. Use l, n, s, p ..., and c to resume."""
@@ -313,6 +345,11 @@ def make_namespace(board: Board) -> dict:
         "move": move,
         "undo": undo,
         "status": status,
+        "engines": engines,
+        "play": play,
+        "human": human,
+        "players": show_players,
+        "match": match,
         "perft": lambda depth: perft(board, depth),
         "debug": debug,
         "pm": pm,
@@ -331,7 +368,7 @@ def _run(namespace: dict) -> None:
 _saved_terminal = None  # terminal settings from before the console started
 
 
-def start_console(board: Board) -> None:
+def start_console(board: Board, players: Players) -> None:
     """Start the console in a background thread. Call shutdown_console() on exit."""
     global _console_thread, _saved_terminal
     # Remember the terminal's normal settings: readline changes them while it
@@ -345,7 +382,7 @@ def start_console(board: Board) -> None:
     if os.environ.get("PYTHONBREAKPOINT") != "0":
         sys.breakpointhook = _breakpointhook
     _console_thread = threading.Thread(
-        target=_run, args=(make_namespace(board),), daemon=True
+        target=_run, args=(make_namespace(board, players),), daemon=True
     )
     _console_thread.start()
 

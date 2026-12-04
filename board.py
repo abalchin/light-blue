@@ -71,6 +71,22 @@ class Board:
         board.load_fen(fen)
         return board
 
+    def copy(self) -> "Board":
+        """An independent copy, including move history (so undo and repetition
+        detection work on it too). Changes to the copy don't affect this board."""
+        new = Board.__new__(Board)
+        new.squares = self.squares.copy()
+        new.side_to_move = self.side_to_move
+        new.castling = self.castling
+        new.en_passant = self.en_passant
+        new.halfmove_clock = self.halfmove_clock
+        new.fullmove_number = self.fullmove_number
+        new._undo = self._undo.copy()  # entries are immutable tuples
+        new._position_counts = self._position_counts.copy()
+        new._legal_cache_key = None
+        new._legal_cache = []
+        return new
+
     def __getitem__(self, square: int | str) -> int:
         return self.squares[Board.to_index(square)]
 
