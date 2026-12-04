@@ -7,8 +7,10 @@ yourself on one computer. There is no online play, multiplayer or engine.
 internal 64-square array, starting in the standard position. Positions can be
 loaded from and saved as FEN strings. Pieces can be placed and inspected from a
 live Python console in the terminal, which also supports full `pdb` debugging
-of the running game. Pieces can be dragged with the mouse; the rules of chess
-are not implemented yet, so any piece can move anywhere.
+of the running game. Pieces are moved by dragging them with the mouse, and the
+full rules of chess are enforced: legal moves only, turns, castling, en passant,
+promotion, check, checkmate and the standard draws. Allowed moves are shown as
+faded circles while a piece is held.
 
 ---
 
@@ -63,23 +65,36 @@ python main.py
 
 | Action | Effect |
 |--------|--------|
-| Left-click a piece and drag | Pick it up; it follows the mouse from where you grabbed it |
-| Release the mouse button | The piece snaps to the centre of the square under the piece's centre |
-| Release off the board, or on its own square | The piece returns to where it was |
+| Left-click a piece and drag | Pick it up (only the side to move's pieces); faded circles show where it may go |
+| Release on an allowed square | The move is played; the piece snaps to the square's centre |
+| Release anywhere else | The piece returns to where it was |
 | Right-click while dragging | Cancel: the piece returns |
+| Pawn dropped on the last rank | A picker shows queen, knight, rook, bishop; click one (click elsewhere / Esc / right-click cancels) |
+| Ctrl+Z | Take back the last move |
 | Esc / close window | Quit |
 
-While dragging, the square the piece came from is tinted and the square it would
-land on is outlined. Dropping onto another piece replaces it (a capture). There
-are no rules yet, and moves don't change the side to move or other FEN state.
+On screen:
+
+- **Faded circles** mark the squares the held piece may move to. Squares where
+  it would capture get a faded **ring** around the enemy piece instead (a dot
+  would be hidden behind it).
+- The square the piece was lifted from is tinted, and the square it would land
+  on is outlined.
+- The **last move**'s two squares are tinted yellow; a king **in check** sits on
+  a red square.
+- **Whose turn it is** is shown by a small circle in that side's colour (white
+  or black) just outside the board's top-right corner. It's hidden once the
+  game is over.
+- The line above the board shows **"Check"** or the result ("Checkmate — White
+  wins", "Draw — stalemate", ...). It's empty during normal play.
 
 ## Project layout
 
 ```
 Chess/
 ├── main.py         Window, drawing and the game loop
-├── piece.py        Piece class: binary encoding of piece type and colour
-├── board.py        Board class: the 64-number array, game state, squares, FEN
+├── piece.py        Piece encoding, Move, and the rules: legal move generation
+├── board.py        Board: the 64-number array, game state, FEN, make/unmake, results
 ├── console.py      Live Python console + pdb integration (runs in a thread)
 ├── PieceImages/    12 SVG piece images, named "<Colour> <Type>.svg"
 ├── CONSOLE.md      Full reference for the console and pdb debugging
@@ -87,7 +102,8 @@ Chess/
 └── CLAUDE.md       Notes for AI assistants continuing the project
 ```
 
-Dependencies between modules: `piece` has none, `board` imports `piece`,
+Dependencies between modules: `piece` has none at runtime (it refers to
+`Board` for type hints only), `board` imports `piece`,
 `console` imports `board` and `piece`, and `main` imports all three.
 The board model (`piece.py`, `board.py`) has no pygame dependency.
 
@@ -186,6 +202,106 @@ board.to_fen()                           # 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R
 - `to_fen()` of a loaded FEN gives back the same string, apart from castling
   letters being put in `KQkq` order.
 
+## The rules
+
+### Where the rules live
+
+Move generation is in **`piece.py`**. Playing moves and the game state are in
+**`board.py`**. The usual way in is through the board:
+
+```python
+board.legal_moves()          # list[Move]: every legal move for the side to move
+board.moves_from("g1")       # [Move(g1h3), Move(g1f3)]: one piece's moves
+board.find_move("e2", "e4")  # the matching legal Move, or None
+board.make_move(move)        # play it (updates turn, castling, en passant, clocks)
+board.unmake_move()          # take the last move back
+board.in_check()             # is the side to move in check?
+board.status()               # 'playing', 'checkmate', 'stalemate', 'fifty-move rule',
+                             # 'threefold repetition' or 'insufficient material'
+board.move_history           # moves played since the position was loaded
+```
+
+**Legal moves are cached.** `legal_moves()` generates them once per position
+and returns the stored list until the position changes. It's cheap to call every
+frame, which the window does. The cache key is the whole position, so edits made
+directly to `squares` from the console are noticed too.
+
+### Moves
+
+A `Move` (in `piece.py`) is a small immutable tuple `(start, target, flag)`:
+
+| Flag | Meaning |
+|------|---------|
+| `Move.NORMAL` | Ordinary move or capture |
+| `Move.DOUBLE_PAWN_PUSH` | Pawn moves two squares; sets the en passant square |
+| `Move.EN_PASSANT` | En passant capture (the captured pawn is beside `target`) |
+| `Move.CASTLE` | King's move of a castle; the rook moves too |
+| `Move.PROMOTE_QUEEN` / `_ROOK` / `_BISHOP` / `_KNIGHT` | Pawn promotes |
+
+`move.uci()` gives the standard text form (`"e2e4"`, `"e7e8q"`);
+`move.is_promotion` and `move.promotion_type` describe promotions.
+
+### How moves are generated
+
+1. **Precomputed tables**, built once when `piece.py` is imported:
+   - `KNIGHT_TARGETS[square]` and `KING_TARGETS[square]`: the squares a knight
+     or king can jump to from each square.
+   - `EDGE_DISTANCE[square][direction]`: how many squares to the board edge in
+     each of the 8 directions, so sliding pieces never wrap around the board.
+2. **Pseudo-legal moves** (`generate_pseudo_legal_moves`): every move the pieces
+   can physically make. Pawns push, double-push, capture, capture en passant and
+   promote (one move per promotion piece). Knights and kings use the tables.
+   Bishops, rooks and queens slide until blocked. Castling requires the right,
+   the rook in place, empty squares between them, and that the king isn't in
+   check and doesn't cross or land on an attacked square.
+3. **Legal moves** (`generate_legal_moves`): each pseudo-legal move is played
+   with `make_move`, kept only if the mover's king isn't attacked afterwards
+   (`is_square_attacked`), then taken back with `unmake_move`. This handles
+   pins, discovered checks and en passant edge cases without special code.
+
+### Game results
+
+`board.status()` reports, in this order:
+
+- **checkmate**: no legal moves and in check
+- **stalemate**: no legal moves and not in check
+- **fifty-move rule**: 100 half-moves without a capture or pawn move
+- **threefold repetition**: the same position (pieces, turn, castling, en
+  passant square) has occurred 3 times since it was loaded
+- **insufficient material**: K v K, K + bishop or knight v K, or K+B v K+B
+  with both bishops on the same colour squares
+
+The draws are applied automatically (no claiming). Once the game is over, no
+piece can be moved; Ctrl+Z still takes moves back.
+
+### Correctness: perft
+
+The move generator is checked with **perft**, which counts every sequence of
+legal moves to a given depth and compares the total with published reference
+values. A single wrong move anywhere changes the count. All of these match:
+
+| Position | Depth | Count |
+|----------|------:|------:|
+| Start position | 4 | 197,281 |
+| "Kiwipete" (castling, pins, en passant, promotions) | 3 | 97,862 |
+| Position 3 (en passant pins, rook endgame) | 4 | 43,238 |
+| Position 4 (promotions with capture, castling rights) | 3 | 9,467 |
+| Position 5 | 3 | 62,379 |
+| Position 6 | 3 | 89,890 |
+
+Run it from the console with `perft(3)`, or in code with
+`from piece import perft; perft(board, depth)`.
+
+### Notes
+
+- Editing the board directly (`board["e4"] = ...`, `place()` / `remove()` in the
+  console) clears the move history, because moves played before an edit can't
+  be cleanly taken back. `load_fen` resets it too.
+- Positions without a king (possible from the console) are allowed; nothing
+  counts as check for a side with no king.
+- After a double pawn push, the en passant square is always set, even if no
+  enemy pawn can capture. This matches most chess software.
+
 ## The window
 
 `main.py` draws, in order, every frame:
@@ -200,12 +316,23 @@ board.to_fen()                           # 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R
    square. Images come from `PieceImages/` via `_piece_image`, which loads the
    SVG named after `Piece.name(piece)` and caches the scaled result.
 
+5. **`draw_status`**: the check or result line above the board (nothing during
+   normal play), and **`draw_turn_indicator`**: the side-to-move circle outside
+   the top-right corner (`TURN_RADIUS`, `TURN_GAP`, `TURN_COLOURS` set its look).
+6. **`draw_game_highlights`**: last-move and check tints (drawn under the pieces).
+7. While dragging: **`draw_move_hints`** (circles and capture rings, drawn over
+   the pieces) and **`draw_held_piece`**. While choosing a promotion:
+   **`draw_promotion_picker`**.
+
 `square_rect(square)` converts a square index to its on-screen `pygame.Rect`;
 `square_at(pos)` does the reverse (window pixel → square index, or `None`).
 
-**Dragging** is handled by the `Drag` class (the held piece, its origin square
-and the grab offset) and `start_drag` / `finish_drag`, called from the mouse
-events in `main()`. Each frame while dragging, `draw_drag_highlights` runs before
+**Dragging** is handled by the `Drag` class (the held piece, its origin square,
+the grab offset and its legal moves) and `start_drag` / `finish_drag`, called
+from the mouse events in `main()`. `start_drag` only picks up the side to move's
+pieces (`can_pick_up`). `finish_drag` plays the move if the drop square is one
+of the piece's legal targets. For a promotion it returns a `PromotionChoice`,
+which the loop keeps until the player clicks a piece in the picker. Each frame while dragging, `draw_drag_highlights` runs before
 the pieces, `draw_pieces` skips the origin square, and `draw_held_piece` draws
 the piece at the mouse on top of everything. `update_cursor` shows a hand over
 pieces.
@@ -261,7 +388,10 @@ All settings are constants at the top of `main.py`:
   from `os.getcwd()`, so `python ~/Chess/main.py` from another directory fails
   with "No such file or directory: .../PieceImages/...". Fix by building the path
   from `Path(__file__).parent` instead.
-- `PIECE_SIZE` is fixed at 150 rather than derived from `SQUARE_SIZE`, so changing
+- `requirements.txt` lists `pygame==2.6.1`, but the project uses **pygame-ce**
+  (2.5.8). Installing from it would add the original pygame alongside pygame-ce,
+  and the two conflict. It should read `pygame-ce==2.5.8`.
+- `PIECE_SIZE` is set by hand rather than derived from `SQUARE_SIZE`, so changing
   `SQUARE_SIZE` alone will make pieces overflow or float in their squares.
 - SVGs are rasterised at their native size and then scaled. pygame-ce's
   `pygame.image.load_sized_svg(path, (w, h))` would render them directly at the
@@ -278,11 +408,15 @@ Done:
 - [x] pdb debugging through the console
 - [x] FEN import/export; game starts in the standard position
 - [x] Drag and drop pieces with the mouse (snap to square on release)
+- [x] Full rules: legal moves (perft-verified), turns, castling, en passant,
+      promotion with a picker, check, checkmate, stalemate, 50-move,
+      threefold repetition, insufficient material
+- [x] Move hints (faded circles), last-move and check highlights, status line
+- [x] Undo (Ctrl+Z / `undo()`)
 
 Next, roughly in order:
 
-- [ ] Track side to move; highlight the last move; click-to-move as well as drag
-- [ ] Legal move generation per piece type
-- [ ] Special moves: castling, en passant, promotion
-- [ ] Check, checkmate, stalemate and draw detection
-- [ ] Move history, undo, flip board
+- [ ] Click-to-move as well as drag
+- [ ] Move list panel in standard notation (e.g. "Nf3", "O-O", "exd6 e.p.")
+- [ ] Redo, flip board, new game button
+- [ ] Sounds for moves, captures and check

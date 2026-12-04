@@ -1,5 +1,7 @@
-"""Binary piece encoding.
+"""Pieces and the rules for moving them.
 
+Piece encoding
+--------------
 A piece is a single int that combines a type (low 3 bits) and a colour (bits 3-4):
 
     type   : None=0, King=1, Pawn=2, Knight=3, Bishop=4, Rook=5, Queen=6   -> 0b00111
@@ -7,7 +9,35 @@ A piece is a single int that combines a type (low 3 bits) and a colour (bits 3-4
 
 e.g. a white bishop is  WHITE | BISHOP = 8 | 4  = 12 = 0b01100
      a black queen is   BLACK | QUEEN  = 16 | 6 = 22 = 0b10110
+
+Legal moves
+-----------
+Usually reached through the board, which caches them until the position changes:
+
+    board.legal_moves()          # list[Move] for the side to move
+    board.moves_from("e2")       # just the moves of the piece on e2
+    [m.uci() for m in board.moves_from("g1")]    # ['g1f3', 'g1h3']
+
+The functions in this file do the work:
+
+1. Lookup tables are computed once, when this module is imported: the squares
+   a knight or king can jump to from every square, and how many squares there
+   are to the board edge in each of the 8 directions (for sliding pieces).
+2. generate_pseudo_legal_moves() lists every move the pieces can physically
+   make, ignoring whether it leaves the mover's own king in check.
+3. generate_legal_moves() plays each of those on the board, throws out the
+   ones that leave the king attacked, and takes it back again.
+
+Castling, en passant and promotion are all handled. Castling also checks that
+the king isn't in check and doesn't pass through or land on an attacked square.
 """
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from board import Board
 
 
 class Piece:
@@ -45,6 +75,11 @@ class Piece:
     def is_colour(piece: int, colour: int) -> bool:
         return Piece.colour(piece) == colour
 
+    @staticmethod
+    def opponent(colour: int) -> int:
+        """Piece.WHITE -> Piece.BLACK and vice versa."""
+        return Piece.BLACK if colour == Piece.WHITE else Piece.WHITE
+
     # Standard letters (as used in FEN): uppercase = White, lowercase = Black
     _TYPE_TO_LETTER = {KING: "k", PAWN: "p", KNIGHT: "n", BISHOP: "b", ROOK: "r", QUEEN: "q"}
     _LETTER_TO_TYPE = {v: k for k, v in _TYPE_TO_LETTER.items()}
@@ -80,3 +115,291 @@ class Piece:
             Piece.QUEEN: "Queen",
         }[Piece.piece_type(piece)]
         return f"{colour} {kind}"
+
+
+# --- Moves -------------------------------------------------------------------
+class Move(NamedTuple):
+    """One move. `flag` marks the special kinds of move."""
+
+    start: int  # square index the piece moves from
+    target: int  # square index it moves to
+    flag: int = 0
+
+    # Flags
+    NORMAL = 0
+    DOUBLE_PAWN_PUSH = 1  # pawn moves two squares (creates an en passant square)
+    EN_PASSANT = 2  # pawn captures en passant (the captured pawn isn't on `target`)
+    CASTLE = 3  # king move of a castle; the rook moves too
+    PROMOTE_QUEEN = 4
+    PROMOTE_ROOK = 5
+    PROMOTE_BISHOP = 6
+    PROMOTE_KNIGHT = 7
+
+    @property
+    def is_promotion(self) -> bool:
+        return self.flag >= Move.PROMOTE_QUEEN
+
+    @property
+    def promotion_type(self) -> int:
+        """Piece type promoted to (Piece.QUEEN ...), or Piece.NONE."""
+        return _PROMOTION_TYPES.get(self.flag, Piece.NONE)
+
+    def uci(self) -> str:
+        """Move in UCI notation: 'e2e4', 'e7e8q' (promotion)."""
+        text = _square_name(self.start) + _square_name(self.target)
+        if self.is_promotion:
+            text += Piece.symbol(Piece.BLACK | self.promotion_type)  # lowercase letter
+        return text
+
+    def __repr__(self) -> str:
+        return f"Move({self.uci()})"
+
+
+def _square_name(square: int) -> str:
+    return "abcdefgh"[square % 8] + "12345678"[square // 8]
+
+
+_PROMOTION_TYPES = {
+    Move.PROMOTE_QUEEN: Piece.QUEEN,
+    Move.PROMOTE_ROOK: Piece.ROOK,
+    Move.PROMOTE_BISHOP: Piece.BISHOP,
+    Move.PROMOTE_KNIGHT: Piece.KNIGHT,
+}
+PROMOTION_FLAGS = tuple(_PROMOTION_TYPES)  # queen, rook, bishop, knight
+
+
+# --- Precomputed tables (built once at import) -------------------------------
+# Square offsets for the 8 directions. Index 0-3 are rook-like, 4-7 bishop-like.
+#                N   S   W   E   NW  SE  NE  SW
+DIRECTIONS = (8, -8, -1, 1, 7, -7, 9, -9)
+ROOK_DIRECTIONS = range(0, 4)
+BISHOP_DIRECTIONS = range(4, 8)
+QUEEN_DIRECTIONS = range(0, 8)
+
+
+def _build_tables():
+    edge_distance = []  # edge_distance[square][direction] = squares until the edge
+    knight_targets = []  # knight_targets[square] = squares a knight can jump to
+    king_targets = []  # king_targets[square] = squares a king can step to
+    jumps = ((1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2))
+    for square in range(64):
+        file, rank = square % 8, square // 8
+        north, south, west, east = 7 - rank, rank, file, 7 - file
+        edge_distance.append((
+            north, south, west, east,
+            min(north, west), min(south, east), min(north, east), min(south, west),
+        ))
+        knight_targets.append(tuple(
+            (rank + dr) * 8 + file + df
+            for df, dr in jumps
+            if 0 <= file + df < 8 and 0 <= rank + dr < 8
+        ))
+        king_targets.append(tuple(
+            (rank + dr) * 8 + file + df
+            for df in (-1, 0, 1) for dr in (-1, 0, 1)
+            if (df or dr) and 0 <= file + df < 8 and 0 <= rank + dr < 8
+        ))
+    return tuple(edge_distance), tuple(knight_targets), tuple(king_targets)
+
+
+EDGE_DISTANCE, KNIGHT_TARGETS, KING_TARGETS = _build_tables()
+
+# Castling: right letter -> (king from, king to, rook from, rook to,
+#                            squares that must be empty, squares the king crosses)
+CASTLING = {
+    "K": (4, 6, 7, 5, (5, 6), (5, 6)),
+    "Q": (4, 2, 0, 3, (1, 2, 3), (3, 2)),
+    "k": (60, 62, 63, 61, (61, 62), (61, 62)),
+    "q": (60, 58, 56, 59, (57, 58, 59), (59, 58)),
+}
+# A move from or to one of these squares removes these castling rights
+CASTLING_RIGHTS_LOST = {4: "KQ", 7: "K", 0: "Q", 60: "kq", 63: "k", 56: "q"}
+
+
+# --- Attacks -----------------------------------------------------------------
+def is_square_attacked(squares: list[int], square: int, by_colour: int) -> bool:
+    """True if any piece of `by_colour` attacks `square`."""
+    knight = by_colour | Piece.KNIGHT
+    for s in KNIGHT_TARGETS[square]:
+        if squares[s] == knight:
+            return True
+
+    king = by_colour | Piece.KING
+    for s in KING_TARGETS[square]:
+        if squares[s] == king:
+            return True
+
+    # Pawns: look back from the square along the attacker's capture diagonals
+    pawn = by_colour | Piece.PAWN
+    file = square % 8
+    if by_colour == Piece.WHITE:
+        if square >= 8:
+            if file > 0 and squares[square - 9] == pawn:
+                return True
+            if file < 7 and squares[square - 7] == pawn:
+                return True
+    elif square < 56:
+        if file > 0 and squares[square + 7] == pawn:
+            return True
+        if file < 7 and squares[square + 9] == pawn:
+            return True
+
+    # Sliding pieces: walk each ray until something blocks it
+    queen = by_colour | Piece.QUEEN
+    for direction in QUEEN_DIRECTIONS:
+        slider = by_colour | (Piece.ROOK if direction < 4 else Piece.BISHOP)
+        step = DIRECTIONS[direction]
+        s = square
+        for _ in range(EDGE_DISTANCE[square][direction]):
+            s += step
+            piece = squares[s]
+            if piece:
+                if piece == slider or piece == queen:
+                    return True
+                break
+    return False
+
+
+def find_king(squares: list[int], colour: int) -> int | None:
+    king = colour | Piece.KING
+    for square, piece in enumerate(squares):
+        if piece == king:
+            return square
+    return None
+
+
+def in_check(board: Board, colour: int | None = None) -> bool:
+    """Is `colour`'s king (default: the side to move) attacked?"""
+    colour = board.side_to_move if colour is None else colour
+    king = find_king(board.squares, colour)
+    return king is not None and is_square_attacked(board.squares, king, Piece.opponent(colour))
+
+
+# --- Move generation ---------------------------------------------------------
+def generate_pseudo_legal_moves(board: Board) -> list[Move]:
+    """Every move the side to move's pieces can make, ignoring check."""
+    squares = board.squares
+    us = board.side_to_move
+    moves: list[Move] = []
+
+    for start, piece in enumerate(squares):
+        if not piece or piece & Piece.COLOUR_MASK != us:
+            continue
+        kind = piece & Piece.TYPE_MASK
+
+        if kind == Piece.PAWN:
+            _pawn_moves(board, start, us, moves)
+
+        elif kind == Piece.KNIGHT or kind == Piece.KING:
+            table = KNIGHT_TARGETS if kind == Piece.KNIGHT else KING_TARGETS
+            for target in table[start]:
+                if squares[target] & Piece.COLOUR_MASK != us:  # empty or enemy
+                    moves.append(Move(start, target))
+            if kind == Piece.KING:
+                _castling_moves(board, start, us, moves)
+
+        else:  # bishop, rook, queen slide until blocked
+            directions = (
+                ROOK_DIRECTIONS if kind == Piece.ROOK
+                else BISHOP_DIRECTIONS if kind == Piece.BISHOP
+                else QUEEN_DIRECTIONS
+            )
+            for direction in directions:
+                step = DIRECTIONS[direction]
+                target = start
+                for _ in range(EDGE_DISTANCE[start][direction]):
+                    target += step
+                    occupant = squares[target]
+                    if occupant & Piece.COLOUR_MASK == us:
+                        break  # own piece blocks
+                    moves.append(Move(start, target))
+                    if occupant:
+                        break  # captured an enemy piece: can't go further
+    return moves
+
+
+def _pawn_moves(board: Board, start: int, us: int, moves: list[Move]) -> None:
+    squares = board.squares
+    forward = 8 if us == Piece.WHITE else -8
+    start_rank = 1 if us == Piece.WHITE else 6
+    last_rank = 7 if us == Piece.WHITE else 0
+    rank, file = start // 8, start % 8
+
+    def add(target: int) -> None:
+        if target // 8 == last_rank:
+            for promotion in PROMOTION_FLAGS:
+                moves.append(Move(start, target, promotion))
+        else:
+            moves.append(Move(start, target))
+
+    one = start + forward
+    if not 0 <= one < 64:
+        return  # pawn on the last rank (only in odd console setups)
+    if squares[one] == Piece.NONE:
+        add(one)
+        two = one + forward
+        if rank == start_rank and squares[two] == Piece.NONE:
+            moves.append(Move(start, two, Move.DOUBLE_PAWN_PUSH))
+
+    for file_step in (-1, 1):
+        if not 0 <= file + file_step < 8:
+            continue
+        target = one + file_step
+        occupant = squares[target]
+        if occupant and occupant & Piece.COLOUR_MASK != us:
+            add(target)
+        elif target == board.en_passant and occupant == Piece.NONE:
+            moves.append(Move(start, target, Move.EN_PASSANT))
+
+
+def _castling_moves(board: Board, start: int, us: int, moves: list[Move]) -> None:
+    squares = board.squares
+    them = Piece.opponent(us)
+    rook = us | Piece.ROOK
+    for right in ("KQ" if us == Piece.WHITE else "kq"):
+        if right not in board.castling:
+            continue
+        king_from, king_to, rook_from, _, must_be_empty, king_path = CASTLING[right]
+        if start != king_from or squares[rook_from] != rook:
+            continue
+        if any(squares[s] for s in must_be_empty):
+            continue
+        if is_square_attacked(squares, king_from, them):
+            continue  # can't castle out of check...
+        if any(is_square_attacked(squares, s, them) for s in king_path):
+            continue  # ...or through or into it
+        moves.append(Move(king_from, king_to, Move.CASTLE))
+
+
+def generate_legal_moves(board: Board) -> list[Move]:
+    """Every legal move for the side to move.
+
+    Each pseudo-legal move is played and taken back; moves that leave the
+    mover's own king attacked are dropped. If the side to move has no king
+    (possible in positions set up from the console) nothing counts as check.
+    """
+    us = board.side_to_move
+    them = Piece.opponent(us)
+    legal = []
+    for move in generate_pseudo_legal_moves(board):
+        board.make_move(move, _record=False)
+        king = find_king(board.squares, us)
+        if king is None or not is_square_attacked(board.squares, king, them):
+            legal.append(move)
+        board.unmake_move(_record=False)
+    return legal
+
+
+def perft(board: Board, depth: int) -> int:
+    """Count all move sequences `depth` moves long (the standard move-generator test)."""
+    if depth == 0:
+        return 1
+    moves = generate_legal_moves(board)
+    if depth == 1:
+        return len(moves)
+    total = 0
+    for move in moves:
+        board.make_move(move, _record=False)
+        total += perft(board, depth - 1)
+        board.unmake_move(_record=False)
+    return total

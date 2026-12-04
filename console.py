@@ -27,7 +27,7 @@ except ImportError:
     termios = None
 
 from board import STARTING_FEN, Board
-from piece import Piece
+from piece import Piece, perft
 
 HELP = """
 Chess debug console
@@ -45,6 +45,11 @@ or as numbers (Piece.WHITE | Piece.QUEEN).
   fen()                  print the current position as a FEN string
   fen("<FEN>")           set the board to a FEN position
   start()                reset to the standard starting position
+  moves()                all legal moves for the side to move
+  moves(square)          legal moves of one piece            moves("g1")
+  move("e2e4")           play a move (UCI; "e7e8n" promotes)
+  undo()                 take back the last move
+  status()               side to move, check, game result
   debug()                pause the game loop in pdb (l, n, s, p, c ...)
   pm()                   post-mortem pdb on the last console error
   commands()             print this help
@@ -208,8 +213,8 @@ def make_namespace(board: Board) -> dict:
         board[square] = Piece.NONE
 
     def clear() -> None:
-        """Empty every square."""
-        board.squares[:] = [Piece.NONE] * 64
+        """Empty every square (and reset turn, castling and move history)."""
+        board.load_fen("8/8/8/8/8/8/8/8 w - - 0 1")
 
     def show(raw: bool = False) -> None:
         """Print the board with rank 8 at the top. raw=True prints the stored numbers."""
@@ -239,6 +244,38 @@ def make_namespace(board: Board) -> dict:
     def start() -> None:
         """Reset the board to the standard starting position."""
         board.load_fen(STARTING_FEN)
+
+    def moves(square: int | str | None = None) -> None:
+        """moves() lists every legal move; moves("g1") just that piece's moves."""
+        legal = board.legal_moves() if square is None else board.moves_from(square)
+        if square is not None and board[square] and not Piece.is_colour(
+            board[square], board.side_to_move
+        ):
+            print("(not this side's turn)")
+        print(f"{len(legal)} move(s):", " ".join(m.uci() for m in legal) or "-")
+
+    def move(uci: str) -> None:
+        """Play a move in UCI notation: move("e2e4"), move("e7e8q") to promote."""
+        uci = uci.strip().lower()
+        promotion = Piece.from_symbol(uci[4]) & Piece.TYPE_MASK if len(uci) == 5 else Piece.QUEEN
+        found = board.find_move(uci[:2], uci[2:4], promotion)
+        if found is None:
+            raise ValueError(f"{uci!r} is not a legal move here (see moves())")
+        board.make_move(found)
+
+    def undo() -> None:
+        """Take back the last move."""
+        taken = board.unmake_move()
+        print(f"took back {taken.uci()}" if taken else "no moves to take back")
+
+    def status() -> None:
+        """Print whose turn it is, check, and the game result."""
+        side = "White" if board.side_to_move == Piece.WHITE else "Black"
+        print(f"{side} to move, move {board.fullmove_number}")
+        print(f"check: {board.in_check()}   status: {board.status()}")
+        print(f"legal moves: {len(board.legal_moves())}")
+        if board.move_history:
+            print("moves played:", " ".join(m.uci() for m in board.move_history))
 
     def debug() -> None:
         """Pause the game loop in pdb. Use l, n, s, p ..., and c to resume."""
@@ -272,6 +309,11 @@ def make_namespace(board: Board) -> dict:
         "info": info,
         "fen": fen,
         "start": start,
+        "moves": moves,
+        "move": move,
+        "undo": undo,
+        "status": status,
+        "perft": lambda depth: perft(board, depth),
         "debug": debug,
         "pm": pm,
         "commands": commands,

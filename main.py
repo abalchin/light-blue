@@ -7,7 +7,7 @@ import pygame
 
 from board import STARTING_FEN, Board
 from console import poll_debug_request, shutdown_console, start_console
-from piece import Piece
+from piece import Move, Piece
 
 # --- Configuration -----------------------------------------------------------
 BOARD_SIZE = 8
@@ -32,6 +32,33 @@ BORDER_WIDTH = max(2, SQUARE_SIZE // 40)
 DRAG_FROM_HIGHLIGHT = (255, 214, 80, 90)  # tint on the square a piece was lifted from (RGBA)
 DRAG_TARGET_OUTLINE = (250, 250, 250, 150)  # outline on the square it would drop onto (RGBA)
 DRAG_TARGET_WIDTH = max(2, SQUARE_SIZE // 32)
+
+# Move hints and highlights (RGBA)
+MOVE_DOT_COLOUR = (20, 20, 20, 70)  # faded circle on each square the held piece may go
+MOVE_DOT_RADIUS = SQUARE_SIZE // 6
+CAPTURE_RING_WIDTH = SQUARE_SIZE // 14  # captures get a ring around the piece instead
+LAST_MOVE_HIGHLIGHT = (255, 214, 80, 70)  # tint on the last move's from/to squares
+CHECK_HIGHLIGHT = (230, 40, 40, 120)  # tint under a king that is in check
+
+# Promotion picker
+PICKER_DIM = (0, 0, 0, 110)  # darkens the board while choosing
+PICKER_BG = (245, 245, 245)
+PICKER_HOVER = (255, 214, 80)
+PROMOTION_CHOICES = (Piece.QUEEN, Piece.KNIGHT, Piece.ROOK, Piece.BISHOP)
+
+# Status line above the board
+STATUS_COLOR = (215, 217, 222)
+STATUS_FONT_SIZE = max(16, SQUARE_SIZE // 4)
+
+# Turn indicator: a small circle in the side to move's colour, outside the
+# board's top-right corner
+TURN_RADIUS = max(6, SQUARE_SIZE // 9)
+TURN_GAP = SQUARE_SIZE // 8  # space between the board's corner and the circle
+TURN_OUTLINE = max(1, SQUARE_SIZE // 60)
+TURN_COLOURS = {  # side -> (fill, outline); outlines keep both visible on the background
+    Piece.WHITE: ((245, 245, 245), (20, 20, 20)),
+    Piece.BLACK: ((20, 20, 20), (150, 152, 158)),
+}
 
 # Background colours (vertical gradient, top -> bottom)
 BG_TOP = (48, 49, 52)
@@ -134,9 +161,12 @@ def draw_pieces(screen: pygame.Surface, board: Board, hidden: int | None = None)
 class Drag:
     """A piece currently held by the mouse."""
 
-    def __init__(self, piece: int, origin: int, mouse: tuple[int, int]) -> None:
+    def __init__(
+        self, piece: int, origin: int, mouse: tuple[int, int], moves: list[Move]
+    ) -> None:
         self.piece = piece
         self.origin = origin
+        self.moves = moves  # the legal moves of this piece
         # Keep the point where the piece was grabbed under the cursor, so it
         # doesn't jump to centre itself on the mouse when picked up.
         centre = square_rect(origin).center
@@ -151,28 +181,59 @@ class Drag:
         return square_at(self.centre(mouse))
 
 
+def can_pick_up(board: Board, square: int | None) -> bool:
+    """Only the side to move's pieces can be picked up."""
+    return (
+        square is not None
+        and board[square] != Piece.NONE
+        and Piece.is_colour(board[square], board.side_to_move)
+    )
+
+
 def start_drag(board: Board, mouse: tuple[int, int]) -> Drag | None:
-    """Pick up the piece under the mouse, if there is one."""
+    """Pick up the piece under the mouse, if it belongs to the side to move."""
     square = square_at(mouse)
-    if square is None or board[square] == Piece.NONE:
+    if not can_pick_up(board, square):
         return None
-    return Drag(board[square], square, mouse)
+    return Drag(board[square], square, mouse, board.moves_from(square))
 
 
-def finish_drag(board: Board, drag: Drag, mouse: tuple[int, int]) -> None:
-    """Drop the held piece onto the square under its centre.
+class PromotionChoice:
+    """A pawn dropped on the last rank, waiting for the player to pick a piece."""
 
-    Dropping off the board, or back on its own square, leaves it where it was.
-    There are no chess rules yet: any piece can go to any square, and a piece
-    already there is replaced (captured).
+    def __init__(self, moves: list[Move], colour: int) -> None:
+        self.moves = moves  # the 4 promotion moves (same start and target)
+        self.colour = colour
+        target = moves[0].target
+        # Stack the choices from the promotion square towards the middle of the board
+        step = -8 if colour == Piece.WHITE else 8
+        self.squares = [target + i * step for i in range(len(PROMOTION_CHOICES))]
+
+    def choice_at(self, mouse: tuple[int, int]) -> Move | None:
+        square = square_at(mouse)
+        if square not in self.squares:
+            return None
+        wanted = PROMOTION_CHOICES[self.squares.index(square)]
+        return next(m for m in self.moves if m.promotion_type == wanted)
+
+
+def finish_drag(board: Board, drag: Drag, mouse: tuple[int, int]) -> PromotionChoice | None:
+    """Drop the held piece onto the square under its centre, if that's a legal move.
+
+    Illegal drops, drops off the board and drops back on the same square all
+    leave the piece where it was. A pawn reaching the last rank returns a
+    PromotionChoice for the player to pick the new piece.
     """
     target = drag.target(mouse)
-    if target is None or target == drag.origin:
-        return
     if board[drag.origin] != drag.piece:
-        return  # the board changed under us (e.g. from the console) - cancel
-    board[target] = drag.piece
-    board[drag.origin] = Piece.NONE
+        return None  # the board changed under us (e.g. from the console) - cancel
+    moves = [m for m in drag.moves if m.target == target]
+    if not moves:
+        return None
+    if moves[0].is_promotion:
+        return PromotionChoice(moves, board.side_to_move)
+    board.make_move(moves[0])
+    return None
 
 
 def draw_drag_highlights(screen: pygame.Surface, drag: Drag, mouse: tuple[int, int]) -> None:
@@ -188,6 +249,114 @@ def draw_drag_highlights(screen: pygame.Surface, drag: Drag, mouse: tuple[int, i
         screen.blit(outline, square_rect(target))
 
 
+def draw_move_hints(screen: pygame.Surface, board: Board, drag: Drag) -> None:
+    """Faded circle in the centre of every square the held piece may move to.
+
+    On a square with a piece to capture, a dot would be hidden behind the
+    piece, so a faded ring around it is drawn instead.
+    """
+    for target in {m.target for m in drag.moves}:
+        hint = _capture_ring() if board[target] else _move_dot()
+        screen.blit(hint, hint.get_rect(center=square_rect(target).center))
+
+
+@cache
+def _move_dot() -> pygame.Surface:
+    size = MOVE_DOT_RADIUS * 2 + 2
+    dot = pygame.Surface((size, size), pygame.SRCALPHA)
+    pygame.draw.circle(dot, MOVE_DOT_COLOUR, (size // 2, size // 2), MOVE_DOT_RADIUS)
+    return dot
+
+
+@cache
+def _capture_ring() -> pygame.Surface:
+    ring = pygame.Surface((SQUARE_SIZE, SQUARE_SIZE), pygame.SRCALPHA)
+    centre = (SQUARE_SIZE // 2, SQUARE_SIZE // 2)
+    pygame.draw.circle(ring, MOVE_DOT_COLOUR, centre, SQUARE_SIZE // 2, CAPTURE_RING_WIDTH)
+    return ring
+
+
+def _tint(screen: pygame.Surface, square: int, colour: tuple[int, int, int, int]) -> None:
+    overlay = pygame.Surface((SQUARE_SIZE, SQUARE_SIZE), pygame.SRCALPHA)
+    overlay.fill(colour)
+    screen.blit(overlay, square_rect(square))
+
+
+def draw_game_highlights(screen: pygame.Surface, board: Board) -> None:
+    """Tint the last move's squares, and the king's square if it's in check."""
+    last = board.last_move
+    if last:
+        _tint(screen, last.start, LAST_MOVE_HIGHLIGHT)
+        _tint(screen, last.target, LAST_MOVE_HIGHLIGHT)
+    if board.in_check():
+        king = board.squares.index(board.side_to_move | Piece.KING)
+        _tint(screen, king, CHECK_HIGHLIGHT)
+
+
+def draw_promotion_picker(
+    screen: pygame.Surface, choice: PromotionChoice, mouse: tuple[int, int]
+) -> None:
+    """Darken the board and show the four pieces a pawn can promote to."""
+    ox, oy = BOARD_ORIGIN
+    dim = pygame.Surface((BOARD_PX, BOARD_PX), pygame.SRCALPHA)
+    dim.fill(PICKER_DIM)
+    screen.blit(dim, (ox, oy))
+
+    hovered = square_at(mouse)
+    for square, kind in zip(choice.squares, PROMOTION_CHOICES):
+        rect = square_rect(square)
+        colour = PICKER_HOVER if square == hovered else PICKER_BG
+        pygame.draw.rect(screen, colour, rect, border_radius=SQUARE_SIZE // 10)
+        image = _piece_image(choice.colour | kind)
+        screen.blit(image, image.get_rect(center=rect.center))
+
+
+def status_text(board: Board) -> str:
+    """Text for above the board: check or the result. Empty during normal play,
+    when the turn indicator circle shows whose move it is."""
+    status = board.status()
+    if status == "checkmate":
+        winner = "Black" if board.side_to_move == Piece.WHITE else "White"
+        return f"Checkmate \u2014 {winner} wins"
+    if status != "playing":
+        return f"Draw \u2014 {status}"
+    return "Check" if board.in_check() else ""
+
+
+def draw_status(screen: pygame.Surface, board: Board, font: pygame.font.Font) -> None:
+    """One line above the board for check, checkmate or a draw."""
+    message = status_text(board)
+    if not message:
+        return
+    text = font.render(message, True, STATUS_COLOR)
+    ox, oy = BOARD_ORIGIN
+    centre = (ox + BOARD_PX // 2, (oy - BORDER_WIDTH) // 2)
+    screen.blit(text, text.get_rect(center=centre))
+
+
+def draw_turn_indicator(screen: pygame.Surface, board: Board) -> None:
+    """Small circle in the side to move's colour, just outside the top-right
+    corner of the board. Hidden once the game is over."""
+    if board.is_game_over():
+        return
+    image = _turn_circle(board.side_to_move)
+    ox, oy = BOARD_ORIGIN
+    corner = (ox + BOARD_PX + BORDER_WIDTH, oy)  # outer top-right of the frame
+    centre = (corner[0] + TURN_GAP + TURN_RADIUS, corner[1] + TURN_RADIUS)
+    screen.blit(image, image.get_rect(center=centre))
+
+
+@cache
+def _turn_circle(colour: int) -> pygame.Surface:
+    fill, outline = TURN_COLOURS[colour]
+    size = TURN_RADIUS * 2 + 4
+    surface = pygame.Surface((size, size), pygame.SRCALPHA)
+    centre = (size // 2, size // 2)
+    pygame.draw.aacircle(surface, outline, centre, TURN_RADIUS)
+    pygame.draw.aacircle(surface, fill, centre, TURN_RADIUS - TURN_OUTLINE)
+    return surface
+
+
 def draw_held_piece(screen: pygame.Surface, drag: Drag, mouse: tuple[int, int]) -> None:
     """Draw the held piece following the mouse, on top of everything else."""
     image = _piece_image(drag.piece)
@@ -200,7 +369,7 @@ _cursor = None  # the system cursor currently shown
 def update_cursor(board: Board, drag: Drag | None, mouse: tuple[int, int]) -> None:
     """Hand cursor over pieces and while dragging; normal arrow elsewhere."""
     square = square_at(mouse)
-    over_piece = square is not None and board[square] != Piece.NONE
+    over_piece = can_pick_up(board, square)
     wanted = pygame.SYSTEM_CURSOR_HAND if drag or over_piece else pygame.SYSTEM_CURSOR_ARROW
     global _cursor
     if wanted != _cursor:  # only call into SDL when it actually changes
@@ -240,7 +409,10 @@ def main() -> None:
     board.load_fen(STARTING_FEN)
     start_console(board)  # live Python prompt in the terminal (see CONSOLE.md)
 
+    status_font = pygame.font.SysFont("dejavusans,arial,helvetica", STATUS_FONT_SIZE)
+
     drag: Drag | None = None  # the piece being dragged, if any
+    promotion: PromotionChoice | None = None  # waiting for a promotion piece to be picked
 
     running = True
     while running:
@@ -249,15 +421,27 @@ def main() -> None:
             if event.type == pygame.QUIT:
                 running = False
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                running = False
+                if promotion:
+                    promotion = None  # Esc cancels a promotion choice
+                else:
+                    running = False
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_z and event.mod & pygame.KMOD_CTRL:
+                drag = promotion = None
+                board.unmake_move()  # Ctrl+Z: take back the last move
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_LEFT:
-                drag = start_drag(board, event.pos)
+                if promotion:
+                    move = promotion.choice_at(event.pos)
+                    if move and board[move.start] == Piece.PAWN | promotion.colour:
+                        board.make_move(move)
+                    promotion = None  # clicking anywhere else cancels
+                else:
+                    drag = start_drag(board, event.pos)
             elif event.type == pygame.MOUSEBUTTONUP and event.button == pygame.BUTTON_LEFT:
                 if drag:
-                    finish_drag(board, drag, event.pos)
+                    promotion = finish_drag(board, drag, event.pos)
                     drag = None
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_RIGHT:
-                drag = None  # right-click cancels a drag: the piece goes back
+                drag = promotion = None  # right-click cancels: the piece goes back
             elif event.type == pygame.WINDOWFOCUSLOST:
                 drag = None  # e.g. alt-tab mid-drag: don't leave a piece stuck to the mouse
 
@@ -267,11 +451,17 @@ def main() -> None:
         draw_background(screen)
         draw_board(screen)
         draw_coordinates(screen, font)
+        draw_status(screen, board, status_font)
+        draw_turn_indicator(screen, board)
+        draw_game_highlights(screen, board)
         if drag:
             draw_drag_highlights(screen, drag, mouse)
         draw_pieces(screen, board, hidden=drag.origin if drag else None)
         if drag:
+            draw_move_hints(screen, board, drag)
             draw_held_piece(screen, drag, mouse)
+        if promotion:
+            draw_promotion_picker(screen, promotion, mouse)
         pygame.display.flip()
         clock.tick(FPS)
 

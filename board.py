@@ -19,9 +19,24 @@ Positions can be loaded from and saved to FEN (Forsyth-Edwards Notation):
 
     board.load_fen(STARTING_FEN)
     board.to_fen()   # 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
+
+Playing moves (the rules themselves live in piece.py):
+
+    board.legal_moves()            # every legal move for the side to move (cached)
+    board.moves_from("e2")         # legal moves of the piece on e2
+    board.make_move(move)          # play a Move
+    board.unmake_move()            # take the last one back
+    board.status()                 # "playing", "checkmate", "stalemate", ...
 """
 
-from piece import Piece
+from piece import (
+    CASTLING,
+    CASTLING_RIGHTS_LOST,
+    Move,
+    Piece,
+    generate_legal_moves,
+    in_check,
+)
 
 FILES = "abcdefgh"
 RANKS = "12345678"
@@ -40,6 +55,15 @@ class Board:
         self.halfmove_clock: int = 0  # moves since last capture or pawn move (50-move rule)
         self.fullmove_number: int = 1  # starts at 1, +1 after each Black move
 
+        # Undo information for every move played, most recent last
+        self._undo: list[tuple] = []
+        # Positions seen since the last reset, for threefold repetition
+        self._position_counts: dict[tuple, int] = {}
+        self._count_position()
+        # Legal moves are generated once per position and kept until it changes
+        self._legal_cache_key: tuple | None = None
+        self._legal_cache: list[Move] = []
+
     @classmethod
     def from_fen(cls, fen: str = STARTING_FEN) -> "Board":
         """Create a new board from a FEN string (default: the starting position)."""
@@ -51,7 +75,10 @@ class Board:
         return self.squares[Board.to_index(square)]
 
     def __setitem__(self, square: int | str, piece: int) -> None:
+        """Set a square directly (e.g. from the console). Clears the move history,
+        since moves played before an edit can't be cleanly taken back."""
         self.squares[Board.to_index(square)] = piece
+        self._reset_history()
 
     # --- Square conversions --------------------------------------------------
     @staticmethod
@@ -145,6 +172,7 @@ class Board:
         self.en_passant = ep_square
         self.halfmove_clock = halfmove_clock
         self.fullmove_number = fullmove_number
+        self._reset_history()
 
     def to_fen(self) -> str:
         """Return the current position as a FEN string."""
@@ -206,3 +234,181 @@ class Board:
             if file != 8:
                 raise ValueError(f"rank {rank + 1} ({row!r}) covers {file} squares, not 8")
         return squares
+
+    # --- Playing moves -------------------------------------------------------
+    def legal_moves(self) -> list[Move]:
+        """All legal moves for the side to move.
+
+        Generated once per position and cached: calling this every frame is
+        cheap. The cache key is the full position, so it also notices changes
+        made directly to `squares` (e.g. from the console).
+        """
+        key = self._position_key()
+        if key != self._legal_cache_key:
+            self._legal_cache = generate_legal_moves(self)
+            self._legal_cache_key = key
+        return self._legal_cache
+
+    def moves_from(self, square: int | str) -> list[Move]:
+        """Legal moves of the piece on `square` (empty if it isn't that side's turn)."""
+        start = Board.to_index(square)
+        return [m for m in self.legal_moves() if m.start == start]
+
+    def find_move(self, start: int | str, target: int | str, promotion: int = Piece.QUEEN) -> Move | None:
+        """The legal move from start to target, or None. For a promotion, picks
+        the move that promotes to `promotion` (a piece type, default queen)."""
+        start, target = Board.to_index(start), Board.to_index(target)
+        for move in self.legal_moves():
+            if move.start == start and move.target == target:
+                if not move.is_promotion or move.promotion_type == promotion:
+                    return move
+        return None
+
+    def make_move(self, move: Move, _record: bool = True) -> None:
+        """Play a move, updating every part of the game state.
+
+        The move is assumed to be legal (use legal_moves() / find_move()).
+        `_record=False` is used internally while searching for legal moves, to
+        skip repetition bookkeeping.
+        """
+        squares = self.squares
+        piece = squares[move.start]
+        us = self.side_to_move
+        captured_square = move.target
+        if move.flag == Move.EN_PASSANT:
+            captured_square = move.target - 8 if us == Piece.WHITE else move.target + 8
+        captured = squares[captured_square]
+
+        self._undo.append((
+            move, piece, captured, captured_square, self.castling,
+            self.en_passant, self.halfmove_clock, self.fullmove_number, _record,
+        ))
+
+        # Move the piece (and whatever it captures)
+        squares[captured_square] = Piece.NONE
+        squares[move.start] = Piece.NONE
+        if move.is_promotion:
+            squares[move.target] = us | move.promotion_type
+        else:
+            squares[move.target] = piece
+
+        if move.flag == Move.CASTLE:
+            for king_from, king_to, rook_from, rook_to, _, _ in CASTLING.values():
+                if move.start == king_from and move.target == king_to:
+                    squares[rook_to] = squares[rook_from]
+                    squares[rook_from] = Piece.NONE
+                    break
+
+        # Castling rights: lost when the king or a rook moves, or a rook is captured
+        lost = CASTLING_RIGHTS_LOST.get(move.start, "") + CASTLING_RIGHTS_LOST.get(move.target, "")
+        if lost:
+            self.castling = "".join(c for c in self.castling if c not in lost)
+
+        if move.flag == Move.DOUBLE_PAWN_PUSH:
+            self.en_passant = (move.start + move.target) // 2  # the square passed over
+        else:
+            self.en_passant = None
+
+        if Piece.piece_type(piece) == Piece.PAWN or captured:
+            self.halfmove_clock = 0
+        else:
+            self.halfmove_clock += 1
+        if us == Piece.BLACK:
+            self.fullmove_number += 1
+        self.side_to_move = Piece.opponent(us)
+
+        if _record:
+            self._count_position()
+
+    def unmake_move(self, _record: bool = True) -> Move | None:
+        """Take back the last move played. Returns it, or None if there is none."""
+        if not self._undo:
+            return None
+        (move, piece, captured, captured_square, castling,
+         en_passant, halfmove, fullmove, recorded) = self._undo.pop()
+
+        if recorded:
+            key = self._repetition_key()
+            self._position_counts[key] -= 1
+            if not self._position_counts[key]:
+                del self._position_counts[key]
+
+        squares = self.squares
+        squares[move.target] = Piece.NONE
+        squares[move.start] = piece  # puts back a pawn if it promoted
+        squares[captured_square] = captured
+
+        if move.flag == Move.CASTLE:
+            for king_from, king_to, rook_from, rook_to, _, _ in CASTLING.values():
+                if move.start == king_from and move.target == king_to:
+                    squares[rook_from] = squares[rook_to]
+                    squares[rook_to] = Piece.NONE
+                    break
+
+        self.castling = castling
+        self.en_passant = en_passant
+        self.halfmove_clock = halfmove
+        self.fullmove_number = fullmove
+        self.side_to_move = Piece.colour(piece)
+        return move
+
+    @property
+    def last_move(self) -> Move | None:
+        return self._undo[-1][0] if self._undo else None
+
+    @property
+    def move_history(self) -> list[Move]:
+        """Moves played since the position was loaded or edited, oldest first."""
+        return [entry[0] for entry in self._undo]
+
+    # --- Game state ----------------------------------------------------------
+    def in_check(self) -> bool:
+        """Is the side to move in check?"""
+        return in_check(self)
+
+    def status(self) -> str:
+        """'playing', 'checkmate', 'stalemate', 'fifty-move rule',
+        'threefold repetition' or 'insufficient material'."""
+        if not self.legal_moves():
+            return "checkmate" if self.in_check() else "stalemate"
+        if self.halfmove_clock >= 100:
+            return "fifty-move rule"
+        if self._position_counts.get(self._repetition_key(), 0) >= 3:
+            return "threefold repetition"
+        if self._insufficient_material():
+            return "insufficient material"
+        return "playing"
+
+    def is_game_over(self) -> bool:
+        return self.status() != "playing"
+
+    def _insufficient_material(self) -> bool:
+        """Neither side can possibly checkmate: K v K, K+minor v K, or
+        K+B v K+B with both bishops on the same colour squares."""
+        others = [(s, p) for s, p in enumerate(self.squares)
+                  if p and Piece.piece_type(p) != Piece.KING]
+        if not others:
+            return True
+        if len(others) == 1:
+            return Piece.piece_type(others[0][1]) in (Piece.KNIGHT, Piece.BISHOP)
+        if len(others) == 2 and all(Piece.piece_type(p) == Piece.BISHOP for _, p in others):
+            (s1, p1), (s2, p2) = others
+            same_square_colour = (s1 // 8 + s1 % 8) % 2 == (s2 // 8 + s2 % 8) % 2
+            return Piece.colour(p1) != Piece.colour(p2) and same_square_colour
+        return False
+
+    # --- Internals -----------------------------------------------------------
+    def _position_key(self) -> tuple:
+        return (tuple(self.squares), self.side_to_move, self.castling, self.en_passant)
+
+    def _repetition_key(self) -> tuple:
+        return self._position_key()
+
+    def _count_position(self) -> None:
+        key = self._repetition_key()
+        self._position_counts[key] = self._position_counts.get(key, 0) + 1
+
+    def _reset_history(self) -> None:
+        self._undo = []
+        self._position_counts = {}
+        self._count_position()
