@@ -28,6 +28,7 @@ except ImportError:
 
 from board import STARTING_FEN, Board
 from piece import Piece, perft
+from pgn import game_to_pgn, load_game, read_pgn_file, save_game
 from players import Players, available_engines, colour_name, match, parse_colour, take_back
 
 HELP = """
@@ -51,6 +52,12 @@ or as numbers (Piece.WHITE | Piece.QUEEN).
   move("e2e4")           play a move (UCI; "e7e8n" promotes)
   undo()                 take back the last move (to your turn, vs an engine)
   status()               side to move, check, game result
+
+Games (PGN files):
+  pgn()                  print the game as PGN
+  save_pgn()             save the game to games/ (like the Save PGN button)
+  load_pgn(path)         load the first game in a PGN file   load_pgn("games/x.pgn")
+  goto(n)                show the position after n moves (0 = start); like the move list
 
 Engines (files in engines/):
   engines()              list the engines
@@ -287,6 +294,28 @@ def make_namespace(board: Board, players: Players) -> dict:
         if board.move_history:
             print("moves played:", " ".join(m.uci() for m in board.move_history))
 
+    def pgn() -> None:
+        """Print the whole game as PGN."""
+        print(game_to_pgn(board, players.label(Piece.WHITE), players.label(Piece.BLACK)), end="")
+
+    def save_pgn() -> None:
+        """Save the game to a new file in games/."""
+        path = save_game(board, players.label(Piece.WHITE), players.label(Piece.BLACK))
+        print(f"saved to {path}")
+
+    def load_pgn(path: str) -> None:
+        """Load the first game in a PGN file, showing its final position."""
+        game = read_pgn_file(path)  # checks every move before the board changes
+        load_game(board, game)
+        tags = game.headers
+        print(f"{tags.get('White', '?')} vs {tags.get('Black', '?')}: "
+              f"{len(game.moves)} moves, result {game.result}")
+
+    def goto(ply: int) -> None:
+        """Show the position after `ply` moves of the game (0 = the start)."""
+        board.go_to(ply)
+        print(f"move {board.ply} of {len(board.game_moves)}")
+
     def engines() -> None:
         """List the engines in the engines/ folder."""
         names = available_engines()
@@ -345,6 +374,10 @@ def make_namespace(board: Board, players: Players) -> dict:
         "move": move,
         "undo": undo,
         "status": status,
+        "pgn": pgn,
+        "save_pgn": save_pgn,
+        "load_pgn": load_pgn,
+        "goto": goto,
         "engines": engines,
         "play": play,
         "human": human,

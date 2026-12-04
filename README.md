@@ -23,6 +23,7 @@ engine from the `engines/` folder; writing a new engine means adding one file.
 - [Project layout](#project-layout)
 - [How the board is represented](#how-the-board-is-represented)
 - [Chess engines](#chess-engines)
+- [Move list and PGN files](#move-list-and-pgn-files)
 - [The window](#the-window)
 - [The debug console](#the-debug-console)
 - [Configuration](#configuration)
@@ -70,6 +71,7 @@ starting (each side is a human unless given an engine):
 ```bash
 python main.py --black random_engine                        # you play White
 python main.py --white random_engine --black random_engine  # engine v engine
+python main.py --pgn games/my_game.pgn                      # load a saved game
 python main.py --help                                       # lists the engines
 ```
 
@@ -82,7 +84,13 @@ python main.py --help                                       # lists the engines
 | Release anywhere else | The piece returns to where it was |
 | Right-click while dragging | Cancel: the piece returns |
 | Pawn dropped on the last rank | A picker shows queen, knight, rook, bishop; click one (click elsewhere / Esc / right-click cancels) |
-| Ctrl+Z | Take back the last move |
+| Ctrl+Z | Take back the last move (it's removed from the game) |
+| ◀ / ▶ buttons, or ← / → keys | Step back / forward through the game's moves |
+| Click a move in the list | Show the position after that move |
+| Home / End | Jump to the start / the latest move |
+| Mouse wheel over the list | Scroll the move list |
+| Save PGN button, or Ctrl+S | Save the game to `games/` |
+| New Game button, or Ctrl+N | Reset to the starting position and clear the move list (unsaved moves are lost) |
 | Esc / close window | Quit |
 
 On screen:
@@ -99,6 +107,9 @@ On screen:
   game is over.
 - The line above the board shows **"Check"** or the result ("Checkmate — White
   wins", "Draw — stalemate", ...). It's empty during normal play.
+- The **move list** to the right of the board shows the game in standard
+  notation. The move that led to the position on the board is highlighted;
+  moves after it (when you've stepped back) are dimmed.
 
 ## Project layout
 
@@ -109,6 +120,9 @@ Chess/
 ├── board.py        Board: the 64-number array, game state, FEN, make/unmake, results
 ├── console.py      Live Python console + pdb integration (runs in a thread)
 ├── players.py      Human or engine per side; loads and runs engines; headless matches
+├── pgn.py          Move notation (SAN) and PGN files: write, save, read, load
+├── move_panel.py   The move list beside the board, its buttons, scrolling
+├── games/          Saved games (.pgn), created by the first save
 ├── engines/        One file per chess engine
 │   └── random_engine.py   Plays random legal moves; the annotated template
 ├── PieceImages/    12 SVG piece images, named "<Colour> <Type>.svg"
@@ -119,10 +133,11 @@ Chess/
 
 Dependencies between modules: `piece` has none at runtime (it refers to
 `Board` for type hints only), `board` imports `piece`,
-`players` imports `board` and `piece` (and loads engines), `console` imports
-`board`, `piece` and `players`, and `main` imports all of them. Engines import
-`board` and `piece` only.
-The board model (`piece.py`, `board.py`) has no pygame dependency.
+`players` and `pgn` import `board` and `piece` (`players` also loads engines),
+`move_panel` imports `board` and `pgn`, `console` imports `board`, `piece`,
+`players` and `pgn`, and `main` imports all of them. Engines import `board`
+and `piece` only.
+The board model (`piece.py`, `board.py`) and `pgn.py` have no pygame dependency.
 
 ## How the board is represented
 
@@ -388,6 +403,86 @@ game   2: Random (random_engine) #2 vs Random (random_engine) #1: 1/2-1/2 stalem
 `(result, board)`, with the full `board.move_history`. `match(..., max_moves=N)`
 calls a game a draw after N full moves, for engines that wander.
 
+## Move list and PGN files
+
+### Browsing a game
+
+The board keeps the whole game, so you can step back through it and forward
+again. Stepping back doesn't delete anything: `Board` remembers the moves
+stepped over until you go forward, or play something else.
+
+| `Board` member | Meaning |
+|----------------|---------|
+| `go_back()` | Step back one move, remembering it. `False` at the start |
+| `go_forward()` | Replay the next remembered move. `False` if there is none |
+| `go_to(ply)` | Show the position after `ply` moves (0 = the start) |
+| `ply` | How many moves lead to the position shown |
+| `game_moves` | The whole game: moves played up to here, then the remembered ones |
+| `browsing` | `True` while an earlier position is shown |
+| `start_fen` | The position the game started from (set by `load_fen` and edits) |
+
+- **Playing a move from an earlier position:** if it's the move that was
+  played in the game, the rest of the game is kept (it's the same as ▶).
+  Any other move starts a new line from there, and the old continuation is
+  dropped.
+- **Ctrl+Z / `undo()`** takes moves back *and removes them*, including any
+  moves after the position shown.
+- **Engines wait while you browse.** An engine doesn't move while an earlier
+  position is shown. It carries on when you return to the latest move, or when
+  you play a different move from there.
+
+### Saving and loading
+
+**Save PGN** (or Ctrl+S, or `save_pgn()` at the console) writes the whole game
+to a new file in `games/`, named by date, time and players, e.g.
+`games/2026-12-04_17-36-25_Human-vs-Random.pgn`. It always saves the whole game,
+even when an earlier position is shown. The terminal prints the path, and the
+button shows "Saved" for a moment.
+
+```
+[Event "Casual game"]
+[Site "?"]
+[Date "2026.12.04"]
+[Round "-"]
+[White "Human"]
+[Black "Random"]
+[Result "*"]
+
+1. e4 b5 2. Nf3 h5 *
+```
+
+- `White` / `Black` are the players' labels ("Human" or the engine's `name`).
+- `Result` is `1-0`, `0-1` or `1/2-1/2` if the game is over on the board, and
+  `*` otherwise.
+- A game that didn't start from the standard position also gets
+  `[SetUp "1"]` and a `[FEN "..."]` tag.
+
+**Loading** with `python main.py --pgn <file>` (or `load_pgn(path)` at the
+console) reads the first game in the file and shows its final position. Use ◀
+or Home to step back through it.
+
+- Comments `{...}`, variations `(...)`, annotation symbols (`!?`, `$1`) and a
+  `FEN` tag are all handled. Variations are skipped: only the main line is loaded.
+- Every move is checked against the rules. If a move can't be read or is
+  illegal, the program stops before opening the window, naming the move, e.g.
+  `could not load x.pgn: move 16. Qb9+: 'Qb9+' is not a move in SAN`.
+- The PGN's player names aren't used: each side is a human unless `--white` /
+  `--black` say otherwise.
+
+### In code (`pgn.py`)
+
+| Function | Returns |
+|----------|---------|
+| `move_to_san(board, move)` | `"Nf3"`, `"O-O"`, `"exd8=Q#"` (board = the position before the move) |
+| `parse_san(board, "Nf3")` | The `Move` (raises `ValueError` if illegal or ambiguous) |
+| `game_to_pgn(board, white, black)` | The game as PGN text |
+| `save_game(board, white, black, directory=GAMES_DIR)` | The path of the new file |
+| `read_pgn_file(path)` / `parse_pgn(text)` | `PgnGame(headers, start_fen, moves, result)` |
+| `load_game(board, game)` | Sets the board to the game, at its final position |
+
+SAN generation and parsing were checked by converting every legal move in
+40 random games (205,933 moves) to SAN and back.
+
 ## The window
 
 `main.py` draws, in order, every frame:
@@ -409,6 +504,12 @@ calls a game a draw after N full moves, for engines that wander.
 7. While dragging: **`draw_move_hints`** (circles and capture rings, drawn over
    the pieces) and **`draw_held_piece`**. While choosing a promotion:
    **`draw_promotion_picker`**.
+
+The **move list** (`MovePanel` in `move_panel.py`) is drawn after the player
+labels, in `move_panel_rect()`: right of the board, between the two labels. It
+reads `board.game_moves` and `board.ply` each frame (SAN is worked out only for
+new moves), so moves from the console or an engine appear too. Its colours
+are constants at the top of `move_panel.py`.
 
 `square_rect(square)` converts a square index to its on-screen `pygame.Rect`;
 `square_at(pos)` does the reverse (window pixel → square index, or `None`).
@@ -462,7 +563,9 @@ All settings are constants at the top of `main.py`:
 | `SQUARE_SIZE`             | Square size in pixels; most sizes derive from it | 160  |
 | `PIECE_SIZE`              | Piece image size in pixels                    | 150     |
 | `MARGIN`                  | Base spacing unit around the board            | `SQUARE_SIZE // 2` |
-| `WINDOW_WIDTH` / `HEIGHT` | Window size; board is centred in it           | 1280+9·margin × 1280+6·margin |
+| `WINDOW_WIDTH` / `HEIGHT` | Window size; board + move list are centred in it | 1280+9·margin × 1280+6·margin |
+| `PANEL_WIDTH`             | Width of the move list                        | `SQUARE_SIZE * 11 // 4` (440) |
+| `MOVE_FONT_SIZE`          | Text size in the move list                    | `SQUARE_SIZE // 6` |
 | `LIGHT_SQUARE` / `DARK_SQUARE` | Square colours                           | beige / brown |
 | `BG_TOP` / `BG_BOTTOM`    | Background gradient colours                   | dark greys |
 | `LABEL_COLOR`             | Coordinate label colour                       | light grey |
@@ -501,12 +604,12 @@ Done:
 - [x] Undo (Ctrl+Z / `undo()`)
 - [x] Engine framework: one file per engine in `engines/`, human/engine per side,
       background thinking, headless matches; random-move engine as the template
+- [x] Move list in SAN with back / forward browsing; save and load PGN files
 
 Next, roughly in order:
 
 - [ ] Click-to-move as well as drag
-- [ ] Move list panel in standard notation (e.g. "Nf3", "O-O", "exd6 e.p.")
-- [ ] Redo, flip board, new game button
+- [ ] Flip board, new game button
 - [ ] Sounds for moves, captures and check
 - [ ] Engines: material evaluation → minimax / alpha-beta search → move ordering,
       piece-square tables, iterative deepening with a time limit

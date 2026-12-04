@@ -133,7 +133,8 @@ class EngineRunner:
     def update(self, board: Board, players: Players) -> Move | None:
         colour = board.side_to_move
         engine = players.engine(colour)
-        if engine is None or board.is_game_over():
+        # Engines wait while an earlier position is shown in the move list
+        if engine is None or board.browsing or board.is_game_over():
             self._job_key = None
             return None
 

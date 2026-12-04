@@ -27,6 +27,14 @@ Playing moves (the rules themselves live in piece.py):
     board.make_move(move)          # play a Move
     board.unmake_move()            # take the last one back
     board.status()                 # "playing", "checkmate", "stalemate", ...
+
+Browsing a game (the move list's back / forward buttons):
+
+    board.go_back()                # step back one move, remembering it
+    board.go_forward()             # replay the next remembered move
+    board.go_to(ply)               # jump to the position after `ply` moves
+    board.game_moves               # the whole game: played + remembered moves
+    board.start_fen                # the position the game started from
 """
 
 from piece import (
@@ -57,9 +65,13 @@ class Board:
 
         # Undo information for every move played, most recent last
         self._undo: list[tuple] = []
+        # Moves stepped back over with go_back(), next one last (see go_forward)
+        self._future: list[Move] = []
         # Positions seen since the last reset, for threefold repetition
         self._position_counts: dict[tuple, int] = {}
-        self._count_position()
+        # The position the move history starts from (set by _reset_history)
+        self.start_fen: str = ""
+        self._reset_history()
         # Legal moves are generated once per position and kept until it changes
         self._legal_cache_key: tuple | None = None
         self._legal_cache: list[Move] = []
@@ -82,6 +94,8 @@ class Board:
         new.halfmove_clock = self.halfmove_clock
         new.fullmove_number = self.fullmove_number
         new._undo = self._undo.copy()  # entries are immutable tuples
+        new._future = self._future.copy()
+        new.start_fen = self.start_fen
         new._position_counts = self._position_counts.copy()
         new._legal_cache_key = None
         new._legal_cache = []
@@ -286,7 +300,15 @@ class Board:
         The move is assumed to be legal (use legal_moves() / find_move()).
         `_record=False` is used internally while searching for legal moves, to
         skip repetition bookkeeping.
+
+        While browsing an earlier position (after go_back), playing the next
+        move of the game keeps the rest of it; any other move replaces it.
         """
+        if _record and self._future:
+            if self._future[-1] == move:
+                self._future.pop()
+            else:
+                self._future.clear()
         squares = self.squares
         piece = squares[move.start]
         us = self.side_to_move
@@ -337,7 +359,16 @@ class Board:
             self._count_position()
 
     def unmake_move(self, _record: bool = True) -> Move | None:
-        """Take back the last move played. Returns it, or None if there is none."""
+        """Take back the last move played. Returns it, or None if there is none.
+
+        The move is forgotten (and so is the rest of the game, if browsing an
+        earlier position). Use go_back() to step back and keep it.
+        """
+        if self._undo and self._undo[-1][8]:  # a real move, not a search move
+            self._future.clear()
+        return self._unmake()
+
+    def _unmake(self) -> Move | None:
         if not self._undo:
             return None
         (move, piece, captured, captured_square, castling,
@@ -376,6 +407,46 @@ class Board:
     def move_history(self) -> list[Move]:
         """Moves played since the position was loaded or edited, oldest first."""
         return [entry[0] for entry in self._undo]
+
+    # --- Browsing the game ---------------------------------------------------
+    @property
+    def game_moves(self) -> list[Move]:
+        """The whole game from start_fen: moves played up to the position shown,
+        then any moves stepped back over with go_back()."""
+        return self.move_history + self._future[::-1]
+
+    @property
+    def ply(self) -> int:
+        """How many moves of the game lead to the position shown."""
+        return len(self._undo)
+
+    @property
+    def browsing(self) -> bool:
+        """True when showing an earlier position (there are moves to go forward to)."""
+        return bool(self._future)
+
+    def go_back(self) -> bool:
+        """Step back one move, remembering it for go_forward(). False at the start."""
+        move = self._unmake()
+        if move is None:
+            return False
+        self._future.append(move)
+        return True
+
+    def go_forward(self) -> bool:
+        """Replay the next move stepped back over. False if there is none."""
+        if not self._future:
+            return False
+        self.make_move(self._future[-1])
+        return True
+
+    def go_to(self, ply: int) -> None:
+        """Show the position after `ply` moves of the game (0 = start_fen)."""
+        ply = max(0, min(ply, len(self._undo) + len(self._future)))
+        while self.ply > ply:
+            self.go_back()
+        while self.ply < ply:
+            self.go_forward()
 
     # --- Game state ----------------------------------------------------------
     def in_check(self) -> bool:
@@ -426,5 +497,7 @@ class Board:
 
     def _reset_history(self) -> None:
         self._undo = []
+        self._future = []
         self._position_counts = {}
         self._count_position()
+        self.start_fen = self.to_fen()

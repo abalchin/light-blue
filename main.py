@@ -7,6 +7,8 @@ import pygame
 
 from board import STARTING_FEN, Board
 from console import poll_debug_request, shutdown_console, start_console
+from move_panel import MovePanel
+from pgn import PgnGame, load_game, read_pgn_file, save_game
 from piece import Move, Piece
 from players import EngineRunner, Players, available_engines, take_back
 
@@ -20,7 +22,12 @@ MARGIN = SQUARE_SIZE // 2  # space between the board and the window edge
 WINDOW_HEIGHT = BOARD_PX + 6 * MARGIN
 WINDOW_WIDTH = BOARD_PX + 9 * MARGIN
 BOARD_ORIGIN = (MARGIN, MARGIN)  # top-left corner of the board in the window
-BOARD_ORIGIN = ((WINDOW_WIDTH//2)-(BOARD_PX//2),(WINDOW_HEIGHT//2)-(BOARD_PX//2) )
+# Move list to the right of the board (between the two player labels)
+PANEL_WIDTH = SQUARE_SIZE * 11 // 4
+PANEL_GAP = SQUARE_SIZE // 8 + max(2, SQUARE_SIZE // 40)  # board edge -> panel (TURN_GAP + BORDER_WIDTH)
+# Board and move list together are centred in the window
+BOARD_ORIGIN = ((WINDOW_WIDTH - (BOARD_PX + PANEL_GAP + PANEL_WIDTH)) // 2, (WINDOW_HEIGHT//2)-(BOARD_PX//2) )
+MOVE_FONT_SIZE = max(14, SQUARE_SIZE // 6)
 FPS = 60
 
 # Board colours
@@ -374,6 +381,35 @@ def draw_player_labels(screen: pygame.Surface, players: Players, font: pygame.fo
         screen.blit(text, text.get_rect(midleft=(x, y)))
 
 
+def move_panel_rect() -> pygame.Rect:
+    """Where the move list goes: right of the board, from its second row to
+    the top of its last row (the player labels sit beside the first and last)."""
+    ox, oy = BOARD_ORIGIN
+    return pygame.Rect(ox + BOARD_PX + PANEL_GAP, oy + SQUARE_SIZE,
+                       PANEL_WIDTH, (BOARD_SIZE - 2) * SQUARE_SIZE)
+
+
+def save_pgn(board: Board, players: Players, panel: MovePanel | None = None):
+    """Save the game to games/ as PGN, report it in the terminal and on the button."""
+    try:
+        path = save_game(board, players.label(Piece.WHITE), players.label(Piece.BLACK))
+    except OSError as error:
+        print(f"\nCould not save the game: {error}")
+        if panel:
+            panel.show_message("Save failed", ok=False)
+        return None
+    print(f"\nGame saved to {path}")
+    if panel:
+        panel.show_message("Saved")
+    return path
+
+
+def new_game(board: Board) -> None:
+    """Back to the starting position. load_fen clears the move history and the
+    remembered moves, so the move list empties too. Players stay as they are."""
+    board.load_fen(STARTING_FEN)
+
+
 def draw_held_piece(screen: pygame.Surface, drag: Drag, mouse: tuple[int, int]) -> None:
     """Draw the held piece following the mouse, on top of everything else."""
     image = _piece_image(drag.piece)
@@ -383,11 +419,14 @@ def draw_held_piece(screen: pygame.Surface, drag: Drag, mouse: tuple[int, int]) 
 _cursor = None  # the system cursor currently shown
 
 
-def update_cursor(board: Board, players: Players, drag: Drag | None, mouse: tuple[int, int]) -> None:
-    """Hand cursor over pieces and while dragging; normal arrow elsewhere."""
+def update_cursor(board: Board, players: Players, drag: Drag | None, mouse: tuple[int, int],
+                  panel: MovePanel | None = None) -> None:
+    """Hand cursor over pieces, while dragging and over the move list's buttons
+    and moves; normal arrow elsewhere."""
     square = square_at(mouse)
     over_piece = can_pick_up(board, players, square)
-    wanted = pygame.SYSTEM_CURSOR_HAND if drag or over_piece else pygame.SYSTEM_CURSOR_ARROW
+    over_panel = panel is not None and panel.is_clickable(board, mouse)
+    wanted = pygame.SYSTEM_CURSOR_HAND if drag or over_piece or over_panel else pygame.SYSTEM_CURSOR_ARROW
     global _cursor
     if wanted != _cursor:  # only call into SDL when it actually changes
         try:
@@ -414,9 +453,19 @@ def draw_coordinates(screen: pygame.Surface, font: pygame.font.Font) -> None:
         screen.blit(text, text.get_rect(center=center))
 
 
-def main(white: str | None = None, black: str | None = None) -> None:
+# Keys that step through the game shown in the move list
+BROWSE_KEYS = {
+    pygame.K_LEFT: Board.go_back,
+    pygame.K_RIGHT: Board.go_forward,
+    pygame.K_HOME: lambda board: board.go_to(0),
+    pygame.K_END: lambda board: board.go_to(len(board.game_moves)),
+}
+
+
+def main(white: str | None = None, black: str | None = None, game: PgnGame | None = None) -> None:
     """Run the game. `white` / `black` name an engine in engines/ to play that
-    side; None (the default) means a human plays it with the mouse."""
+    side; None (the default) means a human plays it with the mouse. `game` (from
+    read_pgn_file) is loaded instead of the starting position, showing its end."""
 
     pygame.init()
     screen = pygame.display.set_mode((WINDOW_WIDTH, WINDOW_HEIGHT))
@@ -426,6 +475,8 @@ def main(white: str | None = None, black: str | None = None) -> None:
 
     board = Board()
     board.load_fen(STARTING_FEN)
+    if game is not None:
+        load_game(board, game)
 
     players = Players()
     players.set(Piece.WHITE, white)
@@ -435,6 +486,8 @@ def main(white: str | None = None, black: str | None = None) -> None:
     start_console(board, players)  # live Python prompt in the terminal (see CONSOLE.md)
 
     status_font = pygame.font.SysFont("dejavusans,arial,helvetica", STATUS_FONT_SIZE)
+    move_font = pygame.font.SysFont("dejavusans,arial,helvetica", MOVE_FONT_SIZE)
+    panel = MovePanel(move_panel_rect(), move_font)  # move list, back/forward, Save PGN, New Game
 
     drag: Drag | None = None  # the piece being dragged, if any
     promotion: PromotionChoice | None = None  # waiting for a promotion piece to be picked
@@ -453,6 +506,25 @@ def main(white: str | None = None, black: str | None = None) -> None:
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_z and event.mod & pygame.KMOD_CTRL:
                 drag = promotion = None
                 take_back(board, players)  # Ctrl+Z: back to the last human turn
+            elif event.type == pygame.KEYDOWN and event.key in BROWSE_KEYS:
+                drag = promotion = None
+                BROWSE_KEYS[event.key](board)  # step through the game's moves
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_s and event.mod & pygame.KMOD_CTRL:
+                save_pgn(board, players, panel)  # Ctrl+S: same as the Save PGN button
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_n and event.mod & pygame.KMOD_CTRL:
+                drag = promotion = None
+                new_game(board)  # Ctrl+N: same as the New Game button
+            elif event.type == pygame.MOUSEWHEEL:
+                panel.handle_event(event, board)  # scrolls the move list
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_LEFT and not promotion and panel.contains(event.pos):
+                action = panel.handle_event(event, board)
+                if action == "save":
+                    save_pgn(board, players, panel)
+                elif action == "new game":
+                    drag = None
+                    new_game(board)
+                elif action == "navigate":
+                    drag = None
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_LEFT:
                 if promotion:
                     move = promotion.choice_at(event.pos)
@@ -475,7 +547,7 @@ def main(white: str | None = None, black: str | None = None) -> None:
             board.make_move(engine_move)
 
         mouse = pygame.mouse.get_pos()
-        update_cursor(board, players, drag, mouse)
+        update_cursor(board, players, drag, mouse, panel)
 
         draw_background(screen)
         draw_board(screen)
@@ -483,6 +555,7 @@ def main(white: str | None = None, black: str | None = None) -> None:
         draw_status(screen, board, status_font)
         draw_turn_indicator(screen, board)
         draw_player_labels(screen, players, font)
+        panel.draw(screen, board, mouse)
         draw_game_highlights(screen, board)
         if drag:
             draw_drag_highlights(screen, drag, mouse)
@@ -508,14 +581,26 @@ def parse_args():
     )
     parser.add_argument("--white", metavar="ENGINE", choices=engines, help="engine to play White")
     parser.add_argument("--black", metavar="ENGINE", choices=engines, help="engine to play Black")
-    return parser.parse_args()
+    parser.add_argument("--pgn", metavar="FILE", help="load the (first) game in a PGN file")
+    args = parser.parse_args()
+
+    args.game = None
+    if args.pgn:
+        try:
+            args.game = read_pgn_file(args.pgn)
+        except (OSError, ValueError) as error:
+            parser.error(f"could not load {args.pgn}: {error}")
+        tags = args.game.headers
+        print(f"Loaded {args.pgn}: {tags.get('White', '?')} vs {tags.get('Black', '?')}, "
+              f"{len(args.game.moves)} moves, result {args.game.result}")
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
     exit_code = 0
     try:
-        main(white=args.white, black=args.black)
+        main(white=args.white, black=args.black, game=args.game)
     except KeyboardInterrupt:  # Ctrl-C in the terminal
         exit_code = 130
     except Exception:
