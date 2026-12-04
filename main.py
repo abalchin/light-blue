@@ -141,6 +141,30 @@ def _piece_image(piece: int) -> pygame.Surface:
     return pygame.transform.smoothscale(image, (PIECE_SIZE, PIECE_SIZE))
 
 
+# Which way round the board is drawn: False = White at the bottom (a1 bottom-left),
+# True = Black at the bottom (h8 bottom-left). Only the drawing and the mouse
+# mapping change; the board array is always a1 = 0 ... h8 = 63.
+_flipped = False
+
+
+def flip_board() -> None:
+    """Turn the board around (the Flip Board button / Ctrl+F)."""
+    global _flipped
+    _flipped = not _flipped
+
+
+def is_flipped() -> bool:
+    return _flipped
+
+
+def _screen_cell(square: int) -> tuple[int, int]:
+    """(column, row) on screen of a square index; row 0 is the top row."""
+    col, row = Board.file_of(square), BOARD_SIZE - 1 - Board.rank_of(square)  # rank 1 at the bottom
+    if _flipped:
+        col, row = BOARD_SIZE - 1 - col, BOARD_SIZE - 1 - row
+    return col, row
+
+
 def square_at(pos: tuple[float, float]) -> int | None:
     """Board square index under a window position, or None if it's off the board."""
     ox, oy = BOARD_ORIGIN
@@ -149,14 +173,15 @@ def square_at(pos: tuple[float, float]) -> int | None:
         return None
     col = int(x // SQUARE_SIZE)
     row = int(y // SQUARE_SIZE)
+    if _flipped:
+        col, row = BOARD_SIZE - 1 - col, BOARD_SIZE - 1 - row
     return Board.index(col, BOARD_SIZE - 1 - row)
 
 
 def square_rect(square: int) -> pygame.Rect:
     """Screen rectangle of a board square index (0 = a1, 63 = h8)."""
     ox, oy = BOARD_ORIGIN
-    col = Board.file_of(square)
-    row = BOARD_SIZE - 1 - Board.rank_of(square)  # rank 1 is drawn at the bottom
+    col, row = _screen_cell(square)
     return pygame.Rect(ox + col * SQUARE_SIZE, oy + row * SQUARE_SIZE, SQUARE_SIZE, SQUARE_SIZE)
 
 
@@ -370,11 +395,12 @@ def _turn_circle(colour: int) -> pygame.Surface:
 
 
 def draw_player_labels(screen: pygame.Surface, players: Players, font: pygame.font.Font) -> None:
-    """Who plays each side, to the right of the board: Black by its top row,
-    White by its bottom row."""
+    """Who plays each side, to the right of the board: each side's label is
+    by its own back row (Black at the top, unless the board is flipped)."""
     ox, oy = BOARD_ORIGIN
     x = ox + BOARD_PX + BORDER_WIDTH + TURN_GAP
-    for colour, row in ((Piece.BLACK, 0), (Piece.WHITE, BOARD_SIZE - 1)):
+    top, bottom = (Piece.WHITE, Piece.BLACK) if _flipped else (Piece.BLACK, Piece.WHITE)
+    for colour, row in ((top, 0), (bottom, BOARD_SIZE - 1)):
         name = "White" if colour == Piece.WHITE else "Black"
         text = font.render(f"{name} \u00b7 {players.label(colour)}", True, PLAYER_LABEL_COLOR)
         y = oy + row * SQUARE_SIZE + SQUARE_SIZE // 2
@@ -442,13 +468,13 @@ def draw_coordinates(screen: pygame.Surface, font: pygame.font.Font) -> None:
     gap = BORDER_WIDTH + MARGIN // 2  # centre of the margin strip
 
     for i in range(BOARD_SIZE):
-        # Ranks: 8 at the top down to 1 at the bottom
-        text = font.render(RANKS[BOARD_SIZE - 1 - i], True, LABEL_COLOR)
+        # Ranks: 8 at the top down to 1 at the bottom (1 at the top if flipped)
+        text = font.render(RANKS[i if _flipped else BOARD_SIZE - 1 - i], True, LABEL_COLOR)
         center = (ox - gap + BORDER_WIDTH // 2, oy + i * SQUARE_SIZE + SQUARE_SIZE // 2)
         screen.blit(text, text.get_rect(center=center))
 
-        # Files: a on the left to h on the right
-        text = font.render(FILES[i], True, LABEL_COLOR)
+        # Files: a on the left to h on the right (h to a if flipped)
+        text = font.render(FILES[BOARD_SIZE - 1 - i if _flipped else i], True, LABEL_COLOR)
         center = (ox + i * SQUARE_SIZE + SQUARE_SIZE // 2, oy + BOARD_PX + gap - BORDER_WIDTH // 2)
         screen.blit(text, text.get_rect(center=center))
 
@@ -487,7 +513,7 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
 
     status_font = pygame.font.SysFont("dejavusans,arial,helvetica", STATUS_FONT_SIZE)
     move_font = pygame.font.SysFont("dejavusans,arial,helvetica", MOVE_FONT_SIZE)
-    panel = MovePanel(move_panel_rect(), move_font)  # move list, back/forward, Save PGN, New Game
+    panel = MovePanel(move_panel_rect(), move_font)  # move list, back/forward, Save PGN, Flip Board, New Game
 
     drag: Drag | None = None  # the piece being dragged, if any
     promotion: PromotionChoice | None = None  # waiting for a promotion piece to be picked
@@ -511,6 +537,9 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
                 BROWSE_KEYS[event.key](board)  # step through the game's moves
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_s and event.mod & pygame.KMOD_CTRL:
                 save_pgn(board, players, panel)  # Ctrl+S: same as the Save PGN button
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_f and event.mod & pygame.KMOD_CTRL:
+                drag = None  # a held piece would jump: drop it back
+                flip_board()  # Ctrl+F: same as the Flip Board button
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_n and event.mod & pygame.KMOD_CTRL:
                 drag = promotion = None
                 new_game(board)  # Ctrl+N: same as the New Game button
@@ -520,6 +549,9 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
                 action = panel.handle_event(event, board)
                 if action == "save":
                     save_pgn(board, players, panel)
+                elif action == "flip":
+                    drag = None
+                    flip_board()
                 elif action == "new game":
                     drag = None
                     new_game(board)

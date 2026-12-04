@@ -7,7 +7,7 @@ go_forward() and go_to(). So moves made from the console or by an engine show
 up here too.
 
     panel = MovePanel(rect, font)
-    action = panel.handle_event(event, board)   # None, "navigate", "save" or "new game"
+    action = panel.handle_event(event, board)   # None, "navigate", "save", "flip" or "new game"
     panel.draw(screen, board, mouse)
 """
 
@@ -56,11 +56,14 @@ class MovePanel:
         pad = max(4, self.row_height // 5)
         self.pad = pad
 
-        # Layout, top to bottom: move list, [back] [forward], [Save PGN], [New Game]
+        # Layout, top to bottom: move list, [back] [forward], [Save PGN],
+        # [Flip Board], [New Game]
         button_height = round(self.row_height * 1.3)
         bottom = self.rect.bottom
+        step = button_height + pad * 2  # one button plus the gap above it
         self.new_game_rect = pygame.Rect(self.rect.x, bottom - button_height, self.rect.w, button_height)
-        self.save_rect = self.new_game_rect.move(0, -(button_height + pad * 2))
+        self.flip_rect = self.new_game_rect.move(0, -step)
+        self.save_rect = self.flip_rect.move(0, -step)
         nav_y = self.save_rect.y - pad * 2 - button_height
         half = (self.rect.w - pad * 2) // 2
         self.back_rect = pygame.Rect(self.rect.x, nav_y, half, button_height)
@@ -163,13 +166,14 @@ class MovePanel:
             or (self.back_rect.collidepoint(mouse) and board.ply > 0)
             or (self.forward_rect.collidepoint(mouse) and board.browsing)
             or self.save_rect.collidepoint(mouse)
+            or self.flip_rect.collidepoint(mouse)
             or self.new_game_rect.collidepoint(mouse)
         )
 
     def handle_event(self, event: pygame.event.Event, board: Board) -> str | None:
         """React to the mouse. Returns "navigate" if the board was stepped to
-        another position, "save" if Save PGN was clicked, "new game" if New
-        Game was clicked, otherwise None."""
+        another position, or "save" / "flip" / "new game" for the Save PGN,
+        Flip Board and New Game buttons, otherwise None."""
         if event.type == pygame.MOUSEWHEEL:
             if self.list_rect.collidepoint(pygame.mouse.get_pos()):
                 self.scroll -= event.y * self.row_height
@@ -183,6 +187,8 @@ class MovePanel:
             return "navigate" if board.go_forward() else None
         if self.save_rect.collidepoint(event.pos):
             return "save"
+        if self.flip_rect.collidepoint(event.pos):
+            return "flip"
         if self.new_game_rect.collidepoint(event.pos):
             return "new game"
         index = self._ply_at(board, event.pos)
@@ -213,6 +219,7 @@ class MovePanel:
         self._draw_button(screen, self.back_rect, mouse, board.ply > 0, arrow=-1)
         self._draw_button(screen, self.forward_rect, mouse, board.browsing, arrow=1)
         self._draw_save_button(screen, mouse)
+        self._draw_text_button(screen, self.flip_rect, mouse, "Flip Board")
         self._draw_text_button(screen, self.new_game_rect, mouse, "New Game")
 
     def _draw_rows(self, screen, board: Board, sans: list[str], mouse) -> None:

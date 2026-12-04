@@ -90,6 +90,7 @@ python main.py --help                                       # lists the engines
 | Home / End | Jump to the start / the latest move |
 | Mouse wheel over the list | Scroll the move list |
 | Save PGN button, or Ctrl+S | Save the game to `games/` |
+| Flip Board button, or Ctrl+F | Turn the board around (Black at the bottom); the coordinates and player labels follow |
 | New Game button, or Ctrl+N | Reset to the starting position and clear the move list (unsaved moves are lost) |
 | Esc / close window | Quit |
 
@@ -609,7 +610,7 @@ Done:
 Next, roughly in order:
 
 - [ ] Click-to-move as well as drag
-- [ ] Flip board, new game button
+- [x] New game and flip board buttons
 - [ ] Sounds for moves, captures and check
 - [ ] Engines: material evaluation → minimax / alpha-beta search → move ordering,
       piece-square tables, iterative deepening with a time limit
