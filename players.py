@@ -92,12 +92,23 @@ class Players:
 
     def __init__(self) -> None:
         self._engines: dict[int, object | None] = {Piece.WHITE: None, Piece.BLACK: None}
+        # The engines/ file each engine came from ("stockfish"), None if not from a file
+        self._sources: dict[int, str | None] = {Piece.WHITE: None, Piece.BLACK: None}
 
     def set(self, colour: str | int, engine: str | object | None) -> None:
-        """Give a side to an engine (by name or as an object), or None for a human."""
+        """Give a side to an engine (by file name or as an object), or None for a human.
+        A name loads engines/<name>.py fresh; if that fails nothing changes."""
+        source = None
         if isinstance(engine, str):
-            engine = load_engine(engine)
-        self._engines[parse_colour(colour)] = engine
+            source = engine.removesuffix(".py")
+            engine = load_engine(source)
+        colour = parse_colour(colour)
+        self._engines[colour] = engine
+        self._sources[colour] = source
+
+    def source(self, colour: int) -> str | None:
+        """File name (without .py) of the engine playing `colour`, if it came from engines/."""
+        return self._sources[colour] if self._engines[colour] is not None else None
 
     def engine(self, colour: int):
         return self._engines[colour]

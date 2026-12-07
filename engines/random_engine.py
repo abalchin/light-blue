@@ -66,6 +66,10 @@ A Move is a small tuple (see piece.py):
 -------------------------------------------------------------------------------
 TRYING AN ENGINE
 -------------------------------------------------------------------------------
+In the window, click the player menu beside the board ("Black   Human") and
+pick your engine: every .py file in engines/ is listed. Choosing it loads the
+file fresh, so after editing your engine just pick it again.
+
 From the terminal, choose who plays each side when the game starts:
 
     python main.py --black random_engine        you play White against it

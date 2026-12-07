@@ -7,10 +7,11 @@ import pygame
 
 from board import STARTING_FEN, Board
 from console import poll_debug_request, shutdown_console, start_console
+from dropdown import Dropdown
 from move_panel import MovePanel
 from pgn import PgnGame, load_game, read_pgn_file, save_game
 from piece import Move, Piece
-from players import EngineRunner, Players, available_engines, take_back
+from players import EngineRunner, Players, available_engines, colour_name, take_back
 
 # --- Configuration -----------------------------------------------------------
 BOARD_SIZE = 8
@@ -58,8 +59,6 @@ PROMOTION_CHOICES = (Piece.QUEEN, Piece.KNIGHT, Piece.ROOK, Piece.BISHOP)
 STATUS_COLOR = (215, 217, 222)
 STATUS_FONT_SIZE = max(16, SQUARE_SIZE // 4)
 
-# Player labels to the right of the board ("Black · Random", "White · Human")
-PLAYER_LABEL_COLOR = (180, 182, 188)
 
 # Turn indicator: a small circle in the side to move's colour, outside the
 # board's top-right corner
@@ -394,17 +393,86 @@ def _turn_circle(colour: int) -> pygame.Surface:
     return surface
 
 
-def draw_player_labels(screen: pygame.Surface, players: Players, font: pygame.font.Font) -> None:
-    """Who plays each side, to the right of the board: each side's label is
-    by its own back row (Black at the top, unless the board is flipped)."""
-    ox, oy = BOARD_ORIGIN
-    x = ox + BOARD_PX + BORDER_WIDTH + TURN_GAP
-    top, bottom = (Piece.WHITE, Piece.BLACK) if _flipped else (Piece.BLACK, Piece.WHITE)
-    for colour, row in ((top, 0), (bottom, BOARD_SIZE - 1)):
-        name = "White" if colour == Piece.WHITE else "Black"
-        text = font.render(f"{name} \u00b7 {players.label(colour)}", True, PLAYER_LABEL_COLOR)
-        y = oy + row * SQUARE_SIZE + SQUARE_SIZE // 2
-        screen.blit(text, text.get_rect(midleft=(x, y)))
+class PlayerMenus:
+    """Who plays each side, chosen from a dropdown beside that side's end of the
+    board (Black at the top unless the board is flipped). The options are Human
+    and every engine file in engines/, read again each time a menu opens."""
+
+    def __init__(self, font: pygame.font.Font) -> None:
+        ox, oy = BOARD_ORIGIN
+        height = round(font.get_linesize() * 1.45 * 1.3)  # same as the panel's buttons
+        x = ox + BOARD_PX + PANEL_GAP
+
+        def box(row: int) -> pygame.Rect:
+            centre_y = oy + row * SQUARE_SIZE + SQUARE_SIZE // 2
+            return pygame.Rect(x, centre_y - height // 2, PANEL_WIDTH, height)
+
+        self.top = Dropdown(box(0), font, opens_up=False)  # opens down over the move list
+        self.bottom = Dropdown(box(BOARD_SIZE - 1), font, opens_up=True)  # opens up
+
+    def sides(self) -> tuple[tuple[Dropdown, int], tuple[Dropdown, int]]:
+        """(menu, colour) for the top and bottom menus, following the board's flip."""
+        top, bottom = (Piece.WHITE, Piece.BLACK) if _flipped else (Piece.BLACK, Piece.WHITE)
+        return (self.top, top), (self.bottom, bottom)
+
+    @staticmethod
+    def options() -> list[tuple[str, str]]:
+        """("human", "Human"), then ("stockfish", "Stockfish") ... per engine file."""
+        return [("human", "Human")] + [
+            (name, name.replace("_", " ").title()) for name in available_engines()
+        ]
+
+    def is_open(self) -> bool:
+        return self.top.is_open or self.bottom.is_open
+
+    def close(self) -> None:
+        self.top.close()
+        self.bottom.close()
+
+    def is_clickable(self, pos) -> bool:
+        return self.top.is_clickable(pos) or self.bottom.is_clickable(pos)
+
+    def handle_click(self, players: Players, pos) -> bool:
+        """Open, choose from or close a menu. True if the click was used here
+        (while a menu is open, every click is: clicking elsewhere closes it)."""
+        for menu, colour in self.sides():
+            if menu.is_open:
+                choice = menu.option_at(pos)
+                menu.close()
+                if choice is not None:
+                    set_player(players, colour, choice)
+                return True
+        for menu, _ in self.sides():
+            if menu.rect.collidepoint(pos):
+                menu.open_with(self.options())
+                return True
+        return False
+
+    def draw(self, screen: pygame.Surface, players: Players, mouse) -> None:
+        """The two closed boxes ("Black   Stockfish  v")."""
+        for menu, colour in self.sides():
+            menu.draw_box(screen, mouse, colour_name(colour), players.label(colour))
+
+    def draw_open_list(self, screen: pygame.Surface, players: Players, mouse) -> None:
+        """The open menu's list, if any: drawn last, on top of everything."""
+        for menu, colour in self.sides():
+            if menu.is_open:
+                menu.draw_list(screen, mouse, players.source(colour) or "human")
+
+
+def set_player(players: Players, colour: int, choice: str) -> None:
+    """Hand a side to a human ("human") or to the engine in engines/<choice>.py.
+    The file is loaded fresh, so choosing an engine again picks up your edits.
+    If it fails to load, the error is printed and the side is left as it was."""
+    try:
+        players.set(colour, None if choice == "human" else choice)
+    except Exception:
+        import traceback
+
+        print(f"\nCould not load engines/{choice}.py:")
+        traceback.print_exc()
+        return
+    print(f"\n{colour_name(colour)} is now played by {players.label(colour)}")
 
 
 def move_panel_rect() -> pygame.Rect:
@@ -446,12 +514,14 @@ _cursor = None  # the system cursor currently shown
 
 
 def update_cursor(board: Board, players: Players, drag: Drag | None, mouse: tuple[int, int],
-                  panel: MovePanel | None = None) -> None:
+                  panel: MovePanel | None = None, menus: PlayerMenus | None = None) -> None:
     """Hand cursor over pieces, while dragging and over the move list's buttons
-    and moves; normal arrow elsewhere."""
+    and moves and the player menus; normal arrow elsewhere."""
     square = square_at(mouse)
-    over_piece = can_pick_up(board, players, square)
-    over_panel = panel is not None and panel.is_clickable(board, mouse)
+    menu_open = menus is not None and menus.is_open()
+    over_piece = can_pick_up(board, players, square) and not menu_open
+    over_panel = (panel is not None and panel.is_clickable(board, mouse) and not menu_open) or (
+        menus is not None and menus.is_clickable(mouse))
     wanted = pygame.SYSTEM_CURSOR_HAND if drag or over_piece or over_panel else pygame.SYSTEM_CURSOR_ARROW
     global _cursor
     if wanted != _cursor:  # only call into SDL when it actually changes
@@ -513,6 +583,7 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
 
     status_font = pygame.font.SysFont("dejavusans,arial,helvetica", STATUS_FONT_SIZE)
     move_font = pygame.font.SysFont("dejavusans,arial,helvetica", MOVE_FONT_SIZE)
+    menus = PlayerMenus(move_font)  # who plays each side: Human or an engine
     panel = MovePanel(move_panel_rect(), move_font)  # move list, back/forward, Save PGN, Flip Board, New Game
 
     drag: Drag | None = None  # the piece being dragged, if any
@@ -525,7 +596,9 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
             if event.type == pygame.QUIT:
                 running = False
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                if promotion:
+                if menus.is_open():
+                    menus.close()  # Esc closes an open player menu
+                elif promotion:
                     promotion = None  # Esc cancels a promotion choice
                 else:
                     running = False
@@ -543,6 +616,11 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
             elif event.type == pygame.KEYDOWN and event.key == pygame.K_n and event.mod & pygame.KMOD_CTRL:
                 drag = promotion = None
                 new_game(board)  # Ctrl+N: same as the New Game button
+            elif (event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_LEFT
+                  and not promotion and not drag and menus.handle_click(players, event.pos)):
+                pass  # a player menu was opened, used or closed
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_RIGHT and menus.is_open():
+                menus.close()
             elif event.type == pygame.MOUSEWHEEL:
                 panel.handle_event(event, board)  # scrolls the move list
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == pygame.BUTTON_LEFT and not promotion and panel.contains(event.pos):
@@ -579,14 +657,14 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
             board.make_move(engine_move)
 
         mouse = pygame.mouse.get_pos()
-        update_cursor(board, players, drag, mouse, panel)
+        update_cursor(board, players, drag, mouse, panel, menus)
 
         draw_background(screen)
         draw_board(screen)
         draw_coordinates(screen, font)
         draw_status(screen, board, status_font)
         draw_turn_indicator(screen, board)
-        draw_player_labels(screen, players, font)
+        menus.draw(screen, players, mouse)
         panel.draw(screen, board, mouse)
         draw_game_highlights(screen, board)
         if drag:
@@ -597,6 +675,7 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
             draw_held_piece(screen, drag, mouse)
         if promotion:
             draw_promotion_picker(screen, promotion, mouse)
+        menus.draw_open_list(screen, players, mouse)
         pygame.display.flip()
         clock.tick(FPS)
 
