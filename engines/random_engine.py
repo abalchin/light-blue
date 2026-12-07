@@ -37,6 +37,17 @@ take them back while searching. The real game is never affected.
     board[square]             same, by index (28) or name ("e4")
     board.move_history        moves played so far in the game, oldest first
     board.to_fen()            the position as a FEN string
+    board.pieces[piece]       set of squares holding that piece, e.g.
+                              board.pieces[Piece.WHITE | Piece.KNIGHT] -> {1, 6}
+                              (read only: make_move keeps it up to date)
+    board.hash                64-bit number identifying the position (Zobrist);
+                              equal positions have equal hashes. Handy as a
+                              key for remembering positions you've searched.
+
+From piece.py, for evaluation:
+
+    attacked_squares(board, colour)   bitmask of squares colour attacks;
+                                      square n is attacked if mask >> n & 1
 
 Pieces are ints (see piece.py):
 

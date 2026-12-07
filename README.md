@@ -252,12 +252,15 @@ board.in_check()             # is the side to move in check?
 board.status()               # 'playing', 'checkmate', 'stalemate', 'fifty-move rule',
                              # 'threefold repetition' or 'insufficient material'
 board.move_history           # moves played since the position was loaded
+board.pieces[Piece.WHITE | Piece.KNIGHT]   # {1, 6}: squares holding that piece
+board.hash                   # 64-bit Zobrist hash of the position
 ```
 
 **Legal moves are cached.** `legal_moves()` generates them once per position
 and returns the stored list until the position changes. It's cheap to call every
 frame, which the window does. The cache key is the whole position, so edits made
-directly to `squares` from the console are noticed too.
+directly to `squares` from the console are noticed too. In that case the piece
+lists and hash are rebuilt before generating.
 
 ### Moves
 
@@ -276,21 +279,57 @@ A `Move` (in `piece.py`) is a small immutable tuple `(start, target, flag)`:
 
 ### How moves are generated
 
-1. **Precomputed tables**, built once when `piece.py` is imported:
-   - `KNIGHT_TARGETS[square]` and `KING_TARGETS[square]`: the squares a knight
-     or king can jump to from each square.
-   - `EDGE_DISTANCE[square][direction]`: how many squares to the board edge in
-     each of the 8 directions, so sliding pieces never wrap around the board.
-2. **Pseudo-legal moves** (`generate_pseudo_legal_moves`): every move the pieces
-   can physically make. Pawns push, double-push, capture, capture en passant and
-   promote (one move per promotion piece). Knights and kings use the tables.
-   Bishops, rooks and queens slide until blocked. Castling requires the right,
-   the rook in place, empty squares between them, and that the king isn't in
-   check and doesn't cross or land on an attacked square.
-3. **Legal moves** (`generate_legal_moves`): each pseudo-legal move is played
-   with `make_move`, kept only if the mover's king isn't attacked afterwards
-   (`is_square_attacked`), then taken back with `unmake_move`. This handles
-   pins, discovered checks and en passant edge cases without special code.
+`generate_legal_moves(board)` produces only legal moves directly. It doesn't
+try each move and take it back. Speed matters because engines and perft
+generate moves for millions of positions.
+
+1. **Piece lists.** `board.pieces[piece]` is the set of squares holding that
+   piece, kept up to date by `make_move` / `unmake_move`. Generation visits
+   only the squares that have pieces, never all 64.
+2. **Precomputed tables**, built once when `piece.py` is imported:
+   - `KNIGHT_TARGETS`, `KING_TARGETS` and `PAWN_CAPTURES`: where each piece
+     can go from each square.
+   - `ROOK_RAYS` / `BISHOP_RAYS` / `QUEEN_RAYS`: the squares along each
+     direction, nearest first, so sliders just walk a tuple until blocked.
+   - **Bitmasks**: a set of squares stored as one int (bit *n* = square *n*,
+     `BIT[n] == 1 << n`). Examples are `KNIGHT_MASK[sq]` and
+     `PAWN_ATTACK_MASK[colour][sq]`. Combining sets of squares is then one `|`
+     or `&`.
+   - **Interned moves**: every possible `Move` is created once
+     (`NORMAL_MOVES[start][target]`, `PROMOTIONS`, ...) and reused, so
+     generation allocates nothing.
+3. **What restricts our pieces**, worked out once per position:
+   - **Attacked squares**: `attacked_squares(board, colour)` gives a bitmask of
+     every square the opponent's pieces attack. It's computed with our king
+     removed, so the king can't step back along the line it's checked on.
+   - **Checkers**: walking out from our king along the rays and knight jumps
+     finds any piece giving check. In double check only the king moves. In
+     single check, other pieces may only move to `check_mask`: the checker's
+     square or the squares between it and the king.
+   - **Pins**: one of our pieces between our king and an enemy slider may only
+     move along that line.
+4. **Moves**, piece by piece, from the piece lists with those restrictions
+   applied:
+   - **King:** only to squares that aren't attacked.
+   - **Castling:** needs the right, the rook in place, empty squares between
+     them, and no attacked square on the king's path. It isn't allowed in check.
+   - **Pawns:** push, double-push, capture, and promote (one move per
+     promotion piece).
+   - **En passant** is the only move still checked by playing it. It's rare,
+     and removing two pawns from one rank can expose the king in a way an
+     ordinary pin doesn't.
+
+`generate_pseudo_legal_moves` and `_generate_legal_moves_slow` keep the simple
+approach: generate everything, play each move, and drop those that leave the
+king attacked. That is the fallback for console positions without exactly one
+king. It is also the reference that the fast generator was fuzz-tested against:
+the two agreed in 62,890 positions from random games.
+
+**Zobrist hash.** `board.hash` is a 64-bit number identifying the position.
+It's built by XOR-ing a fixed random number for each piece on each square,
+plus the castling rights, the en passant square and the side to move.
+`make_move` updates it with a few XORs. Threefold repetition counts positions
+by hash, and engines can use it as a transposition-table key.
 
 ### Game results
 
@@ -313,17 +352,35 @@ The move generator is checked with **perft**, which counts every sequence of
 legal moves to a given depth and compares the total with published reference
 values. A single wrong move anywhere changes the count. All of these match:
 
-| Position | Depth | Count |
-|----------|------:|------:|
-| Start position | 4 | 197,281 |
-| "Kiwipete" (castling, pins, en passant, promotions) | 3 | 97,862 |
-| Position 3 (en passant pins, rook endgame) | 4 | 43,238 |
-| Position 4 (promotions with capture, castling rights) | 3 | 9,467 |
-| Position 5 | 3 | 62,379 |
-| Position 6 | 3 | 89,890 |
+| Position | Depth | Count | Time |
+|----------|------:|------:|-----:|
+| Start position | 5 | 4,865,609 | 1.3 s |
+| "Kiwipete" (castling, pins, en passant, promotions) | 4 | 4,085,603 | 0.8 s |
+| Position 3 (en passant pins, rook endgame) | 6 | 11,030,083 | 2.7 s |
+| Position 4 (promotions with capture, castling rights) | 4 | 422,333 | 0.1 s |
+| Position 5 | 4 | 2,103,487 | 0.5 s |
+| Position 6 | 4 | 3,894,594 | 0.7 s |
 
-Run it from the console with `perft(3)`, or in code with
-`from piece import perft; perft(board, depth)`.
+That's about 3.5 to 6 million nodes per second. The old generator, which played
+and took back every move, managed about 0.45 million.
+
+perft counts the moves at the last level without playing them ("bulk
+counting").
+
+**perft never changes the board you give it.** It makes one copy at the start
+and searches that. Running it on the game's board doesn't move anything in the
+window, and an engine can call it on its own board safely. Move generation
+itself only reads the board. The one exception is en passant, which is briefly
+played and taken back to check it's legal.
+
+| Function (`piece.py`) | Returns |
+|---|---|
+| `perft(board, depth)` | The node count |
+| `timed_perft(board, depth)` | `(nodes, seconds)`, and prints e.g. `perft(5): 4,865,609 nodes in 1.36s (3.58M nodes/s)` |
+| `perft_divide(board, depth)` | The count split by first move, `{'e2e4': 13160, ...}`. When a count is wrong, compare it with another program's divide to find the move that's mishandled |
+
+From the console, `perft(4)` is `timed_perft` on the game's board, and
+`perft_divide(3)` is also available.
 
 ### Notes
 

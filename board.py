@@ -37,9 +37,11 @@ Browsing a game (the move list's back / forward buttons):
     board.start_fen                # the position the game started from
 """
 
+import random
+
 from piece import (
-    CASTLING,
-    CASTLING_RIGHTS_LOST,
+    CASTLE_ROOK,
+    RIGHTS_LOST,
     Move,
     Piece,
     generate_legal_moves,
@@ -50,6 +52,24 @@ FILES = "abcdefgh"
 RANKS = "12345678"
 
 STARTING_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+# --- Zobrist hashing ---------------------------------------------------------
+# Each position gets a 64-bit number, `board.hash`, made by XOR-ing together
+# a fixed random number for every (piece, square), the castling rights, the
+# en passant square and the side to move. A move only changes a few of those,
+# so make_move updates the hash with a few XORs instead of rereading the board.
+# Equal positions always have equal hashes (different positions colliding is
+# astronomically unlikely). Used for repetition detection, and useful for
+# engines' transposition tables.
+_rng = random.Random(20261207)  # fixed seed: the same hashes every run
+ZOBRIST_PIECE = tuple(tuple(_rng.getrandbits(64) for _ in range(64)) for _ in range(32))
+ZOBRIST_BLACK = _rng.getrandbits(64)  # XOR-ed in when Black is to move
+ZOBRIST_EN_PASSANT = tuple(_rng.getrandbits(64) for _ in range(64))
+ZOBRIST_CASTLING = {
+    "".join(c for i, c in enumerate("KQkq") if bits >> i & 1): _rng.getrandbits(64)
+    for bits in range(16)
+}
+_PROMOTED_TYPE = (0, 0, 0, 0, Piece.QUEEN, Piece.ROOK, Piece.BISHOP, Piece.KNIGHT)  # by Move flag
 
 
 class Board:
@@ -68,13 +88,19 @@ class Board:
         # Moves stepped back over with go_back(), next one last (see go_forward)
         self._future: list[Move] = []
         # Positions seen since the last reset, for threefold repetition
-        self._position_counts: dict[tuple, int] = {}
+        self._position_counts: dict[int, int] = {}  # position hash -> times seen
         # The position the move history starts from (set by _reset_history)
         self.start_fen: str = ""
-        self._reset_history()
         # Legal moves are generated once per position and kept until it changes
         self._legal_cache_key: tuple | None = None
         self._legal_cache: list[Move] = []
+        # pieces[piece value] = the set of squares holding that piece, e.g.
+        # pieces[Piece.WHITE | Piece.KNIGHT] == {1, 6} at the start. Kept in step
+        # with `squares` by make_move / unmake_move, so move generation visits
+        # only the squares that have pieces. (Indexed 0-31: any 5-bit value.)
+        self.pieces: list[set[int]] = [set() for _ in range(32)]
+        self.hash: int = 0  # Zobrist hash of the position (see above)
+        self._reset_history()  # also builds the piece lists and hash
 
     @classmethod
     def from_fen(cls, fen: str = STARTING_FEN) -> "Board":
@@ -94,6 +120,8 @@ class Board:
         new.halfmove_clock = self.halfmove_clock
         new.fullmove_number = self.fullmove_number
         new._undo = self._undo.copy()  # entries are immutable tuples
+        new.pieces = [s.copy() for s in self.pieces]
+        new.hash = self.hash
         new._future = self._future.copy()
         new.start_fen = self.start_fen
         new._position_counts = self._position_counts.copy()
@@ -275,6 +303,7 @@ class Board:
         """
         key = self._position_key()
         if key != self._legal_cache_key:
+            self._resync()  # in case `squares` or the state was edited directly
             self._legal_cache = generate_legal_moves(self)
             self._legal_cache_key = key
         return self._legal_cache
@@ -309,51 +338,72 @@ class Board:
                 self._future.pop()
             else:
                 self._future.clear()
+
+        start, target, flag = move
         squares = self.squares
-        piece = squares[move.start]
+        pieces = self.pieces
+        piece = squares[start]
         us = self.side_to_move
-        captured_square = move.target
-        if move.flag == Move.EN_PASSANT:
-            captured_square = move.target - 8 if us == Piece.WHITE else move.target + 8
+        captured_square = target
+        if flag == Move.EN_PASSANT:
+            captured_square = target - 8 if us == Piece.WHITE else target + 8
         captured = squares[captured_square]
+        h = self.hash
 
         self._undo.append((
             move, piece, captured, captured_square, self.castling,
-            self.en_passant, self.halfmove_clock, self.fullmove_number, _record,
+            self.en_passant, self.halfmove_clock, self.fullmove_number, _record, h,
         ))
 
-        # Move the piece (and whatever it captures)
-        squares[captured_square] = Piece.NONE
-        squares[move.start] = Piece.NONE
-        if move.is_promotion:
-            squares[move.target] = us | move.promotion_type
-        else:
-            squares[move.target] = piece
+        # Move the piece (and whatever it captures), keeping the piece lists
+        # and the hash in step with the squares
+        if captured:
+            squares[captured_square] = Piece.NONE
+            pieces[captured].discard(captured_square)
+            h ^= ZOBRIST_PIECE[captured][captured_square]
+        squares[start] = Piece.NONE
+        pieces[piece].discard(start)
+        placed = us | _PROMOTED_TYPE[flag] if flag >= Move.PROMOTE_QUEEN else piece
+        squares[target] = placed
+        pieces[placed].add(target)
+        h ^= ZOBRIST_PIECE[piece][start] ^ ZOBRIST_PIECE[placed][target]
 
-        if move.flag == Move.CASTLE:
-            for king_from, king_to, rook_from, rook_to, _, _ in CASTLING.values():
-                if move.start == king_from and move.target == king_to:
-                    squares[rook_to] = squares[rook_from]
-                    squares[rook_from] = Piece.NONE
-                    break
+        if flag == Move.CASTLE:
+            rook_from, rook_to = CASTLE_ROOK[target]
+            rook = squares[rook_from]
+            squares[rook_to] = rook
+            squares[rook_from] = Piece.NONE
+            rooks = pieces[rook]
+            rooks.discard(rook_from)
+            rooks.add(rook_to)
+            h ^= ZOBRIST_PIECE[rook][rook_from] ^ ZOBRIST_PIECE[rook][rook_to]
 
         # Castling rights: lost when the king or a rook moves, or a rook is captured
-        lost = CASTLING_RIGHTS_LOST.get(move.start, "") + CASTLING_RIGHTS_LOST.get(move.target, "")
-        if lost:
-            self.castling = "".join(c for c in self.castling if c not in lost)
+        castling = self.castling
+        if castling:
+            lost = RIGHTS_LOST[start] + RIGHTS_LOST[target]
+            if lost:
+                new_rights = "".join(c for c in castling if c not in lost)
+                if new_rights != castling:
+                    h ^= ZOBRIST_CASTLING[castling] ^ ZOBRIST_CASTLING[new_rights]
+                    self.castling = new_rights
 
-        if move.flag == Move.DOUBLE_PAWN_PUSH:
-            self.en_passant = (move.start + move.target) // 2  # the square passed over
+        if self.en_passant is not None:
+            h ^= ZOBRIST_EN_PASSANT[self.en_passant]
+        if flag == Move.DOUBLE_PAWN_PUSH:
+            self.en_passant = (start + target) // 2  # the square passed over
+            h ^= ZOBRIST_EN_PASSANT[self.en_passant]
         else:
             self.en_passant = None
 
-        if Piece.piece_type(piece) == Piece.PAWN or captured:
+        if piece & Piece.TYPE_MASK == Piece.PAWN or captured:
             self.halfmove_clock = 0
         else:
             self.halfmove_clock += 1
         if us == Piece.BLACK:
             self.fullmove_number += 1
-        self.side_to_move = Piece.opponent(us)
+        self.side_to_move = us ^ Piece.COLOUR_MASK
+        self.hash = h ^ ZOBRIST_BLACK
 
         if _record:
             self._count_position()
@@ -372,31 +422,41 @@ class Board:
         if not self._undo:
             return None
         (move, piece, captured, captured_square, castling,
-         en_passant, halfmove, fullmove, recorded) = self._undo.pop()
+         en_passant, halfmove, fullmove, recorded, h) = self._undo.pop()
 
         if recorded:
-            key = self._repetition_key()
+            key = self.hash
             self._position_counts[key] -= 1
             if not self._position_counts[key]:
                 del self._position_counts[key]
 
+        start, target, flag = move
         squares = self.squares
-        squares[move.target] = Piece.NONE
-        squares[move.start] = piece  # puts back a pawn if it promoted
-        squares[captured_square] = captured
+        pieces = self.pieces
+        placed = squares[target]
+        squares[target] = Piece.NONE
+        pieces[placed].discard(target)
+        squares[start] = piece  # puts back a pawn if it promoted
+        pieces[piece].add(start)
+        if captured:
+            squares[captured_square] = captured
+            pieces[captured].add(captured_square)
 
-        if move.flag == Move.CASTLE:
-            for king_from, king_to, rook_from, rook_to, _, _ in CASTLING.values():
-                if move.start == king_from and move.target == king_to:
-                    squares[rook_from] = squares[rook_to]
-                    squares[rook_to] = Piece.NONE
-                    break
+        if flag == Move.CASTLE:
+            rook_from, rook_to = CASTLE_ROOK[target]
+            rook = squares[rook_to]
+            squares[rook_from] = rook
+            squares[rook_to] = Piece.NONE
+            rooks = pieces[rook]
+            rooks.discard(rook_to)
+            rooks.add(rook_from)
 
         self.castling = castling
         self.en_passant = en_passant
         self.halfmove_clock = halfmove
         self.fullmove_number = fullmove
-        self.side_to_move = Piece.colour(piece)
+        self.side_to_move = piece & Piece.COLOUR_MASK
+        self.hash = h
         return move
 
     @property
@@ -488,14 +548,46 @@ class Board:
     def _position_key(self) -> tuple:
         return (tuple(self.squares), self.side_to_move, self.castling, self.en_passant)
 
-    def _repetition_key(self) -> tuple:
-        return self._position_key()
+    def _repetition_key(self) -> int:
+        return self.hash
 
     def _count_position(self) -> None:
-        key = self._repetition_key()
+        key = self.hash
         self._position_counts[key] = self._position_counts.get(key, 0) + 1
 
+    def _compute_hash(self) -> int:
+        """The Zobrist hash worked out from scratch (make_move updates it incrementally)."""
+        h = ZOBRIST_CASTLING[self.castling]
+        for square, piece in enumerate(self.squares):
+            if piece:
+                h ^= ZOBRIST_PIECE[piece][square]
+        if self.en_passant is not None:
+            h ^= ZOBRIST_EN_PASSANT[self.en_passant]
+        if self.side_to_move == Piece.BLACK:
+            h ^= ZOBRIST_BLACK
+        return h
+
+    def _rebuild(self) -> None:
+        """Rebuild the piece lists and the hash from `squares` and the state."""
+        pieces = [set() for _ in range(32)]
+        for square, piece in enumerate(self.squares):
+            if piece:
+                pieces[piece & 31].add(square)
+        self.pieces[:] = pieces
+        self.hash = self._compute_hash()
+
+    def _resync(self) -> None:
+        """Rebuild the piece lists and hash if something changed the board
+        without going through make_move / load_fen / board[sq] = ..., such as
+        `board.squares[28] = ...` or `board.side_to_move = ...` typed at the
+        console. Called when the legal-move cache misses, before generating."""
+        if self._compute_hash() != self.hash or any(
+            self.squares[s] != piece for piece, group in enumerate(self.pieces) for s in group
+        ):
+            self._rebuild()
+
     def _reset_history(self) -> None:
+        self._rebuild()  # squares were set wholesale (FEN) or edited
         self._undo = []
         self._future = []
         self._position_counts = {}

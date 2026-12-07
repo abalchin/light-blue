@@ -27,7 +27,7 @@ except ImportError:
     termios = None
 
 from board import STARTING_FEN, Board
-from piece import Piece, perft
+from piece import Piece, perft_divide, timed_perft
 from pgn import game_to_pgn, load_game, read_pgn_file, save_game
 from players import Players, available_engines, colour_name, match, parse_colour, take_back
 
@@ -52,6 +52,8 @@ or as numbers (Piece.WHITE | Piece.QUEEN).
   move("e2e4")           play a move (UCI; "e7e8n" promotes)
   undo()                 take back the last move (to your turn, vs an engine)
   status()               side to move, check, game result
+  perft(depth)           count move sequences, timed (runs on a copy)  perft(4)
+  perft_divide(depth)    perft split by first move                    perft_divide(3)
 
 Games (PGN files):
   pgn()                  print the game as PGN
@@ -383,7 +385,8 @@ def make_namespace(board: Board, players: Players) -> dict:
         "human": human,
         "players": show_players,
         "match": match,
-        "perft": lambda depth: perft(board, depth),
+        "perft": lambda depth: timed_perft(board, depth),  # on a copy: the window doesn't change
+        "perft_divide": lambda depth: perft_divide(board, depth),
         "debug": debug,
         "pm": pm,
         "commands": commands,

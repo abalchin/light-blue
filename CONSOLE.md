@@ -64,7 +64,8 @@ Empty squares are `0`.
 | `save_pgn()`            | Save the game to `games/` (like the Save PGN button) | `save_pgn()` |
 | `load_pgn(path)`        | Load the first game in a PGN file, at its end | `load_pgn("games/x.pgn")` |
 | `goto(n)`               | Show the position after n moves (0 = start), like clicking the move list | `goto(10)` |
-| `perft(depth)`          | Count move sequences (move-generator test) | `perft(3)`           |
+| `perft(depth)`          | Count move sequences (move-generator test) and time it. Runs on a copy, so the window doesn't change. Returns `(nodes, seconds)` | `perft(4)` |
+| `perft_divide(depth)`   | perft split by first move, `{"e2e4": 13160, ...}` | `perft_divide(3)` |
 | `engines()`             | List the engines in `engines/`             | `engines()`          |
 | `play(engine, colour)`  | Let an engine play a side (re-reads its file) | `play("random_engine", "black")` |
 | `human(colour)`         | Play a side yourself again                 | `human("black")`     |
