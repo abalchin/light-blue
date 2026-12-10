@@ -185,7 +185,7 @@ PROMOTION_FLAGS = tuple(_PROMOTION_TYPES)  # queen, rook, bishop, knight
 # "is square t attacked?" is `attacked & BIT[t]`.
 
 # Square offsets for the 8 directions. Index 0-3 are rook-like, 4-7 bishop-like.
-#                N   S   W   E   NW  SE  NE  SW
+#             N   S   W  E  NW  SE NE SW
 DIRECTIONS = (8, -8, -1, 1, 7, -7, 9, -9)
 ROOK_DIRECTIONS = range(0, 4)
 BISHOP_DIRECTIONS = range(4, 8)

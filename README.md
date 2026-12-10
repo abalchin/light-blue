@@ -65,8 +65,10 @@ python main.py
 - A window opens with the board. Close it or press **Esc** to quit.
 - The terminal shows a `>>>` prompt: the [debug console](#the-debug-console).
 
-To play against an engine, or watch engines play each other, name them when
-starting (each side is a human unless given an engine):
+To play against an engine, pick it from the **player menu** beside the board.
+Click the box at the top, "Black   Human ▾", and choose an engine. Every `.py`
+file in `engines/` is listed. You can also name engines when starting (each
+side is a human unless given an engine):
 
 ```bash
 python main.py --black random_engine                        # you play White
@@ -90,7 +92,8 @@ python main.py --help                                       # lists the engines
 | Home / End | Jump to the start / the latest move |
 | Mouse wheel over the list | Scroll the move list |
 | Save PGN button, or Ctrl+S | Save the game to `games/` |
-| Flip Board button, or Ctrl+F | Turn the board around (Black at the bottom); the coordinates and player labels follow |
+| Flip Board button, or Ctrl+F | Turn the board around (Black at the bottom); the coordinates and player menus follow |
+| Player menu ("Black   Human ▾") | Choose who plays that side: Human or any engine in `engines/`. Esc, right-click or clicking elsewhere closes it |
 | New Game button, or Ctrl+N | Reset to the starting position and clear the move list (unsaved moves are lost) |
 | Esc / close window | Quit |
 
@@ -123,6 +126,7 @@ Chess/
 ├── players.py      Human or engine per side; loads and runs engines; headless matches
 ├── pgn.py          Move notation (SAN) and PGN files: write, save, read, load
 ├── move_panel.py   The move list beside the board, its buttons, scrolling
+├── dropdown.py     The dropdown menus used to choose who plays each side
 ├── games/          Saved games (.pgn), created by the first save
 ├── engines/        One file per chess engine
 │   └── random_engine.py   Plays random legal moves; the annotated template
@@ -425,11 +429,19 @@ The rules an engine can rely on:
   reported in the terminal. In the window that side goes back to a human; in a
   headless match that engine loses the game.
 - `Engine()` is created with no arguments (give any parameters defaults).
+- The game sets `engine.colour` (`Piece.WHITE` or `Piece.BLACK`) to the side it
+  plays, both in the window and in `match()`.
+- Optional: set `self.eval` (a number or text) in `choose_move` and the window
+  shows it beside that engine's player menu, e.g. `Eval  +1.00` (above the top
+  menu, below the bottom one). Engine Zero shows its material evaluation
+  (White minus Black) this way, and keeps `self.score`, the same value from its
+  own side's point of view, for choosing moves.
 
 ### Playing and testing engines
 
 | Where | How |
 |-------|-----|
+| The window | The player menu by each side's end of the board: Human, or any engine file. Choosing an engine loads its file fresh, so pick it again after editing |
 | Starting the game | `python main.py --white ENGINE --black ENGINE` |
 | Console, mid-game | `play("random_engine", "black")`, `human("black")`, `players()`, `engines()` |
 | Console, no window | `match("my_engine", "random_engine", games=20)`: alternates colours, prints each game and the score |
@@ -564,10 +576,19 @@ SAN generation and parsing were checked by converting every legal move in
    **`draw_promotion_picker`**.
 
 The **move list** (`MovePanel` in `move_panel.py`) is drawn after the player
-labels, in `move_panel_rect()`: right of the board, between the two labels. It
+menus, in `move_panel_rect()`: right of the board, between the two player menus. It
 reads `board.game_moves` and `board.ply` each frame (SAN is worked out only for
 new moves), so moves from the console or an engine appear too. Its colours
 are constants at the top of `move_panel.py`.
+
+The **player menus** (`PlayerMenus` in `main.py`, built on `Dropdown` in
+`dropdown.py`) sit beside the board's first and last rows: Black's at the top,
+or White's when the board is flipped. The options are Human plus every file in
+`engines/`, read when the menu opens, so a new engine appears without a
+restart. The top menu opens downwards over the move list and the bottom one
+opens upwards. Choosing an option calls `set_player`, which loads the engine
+fresh. If the file has an error, the traceback is printed and the side is left
+as it was. The open list is drawn last, on top of everything.
 
 `square_rect(square)` converts a square index to its on-screen `pygame.Rect`;
 `square_at(pos)` does the reverse (window pixel → square index, or `None`).

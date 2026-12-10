@@ -35,7 +35,7 @@ if str(PROJECT_DIR) not in sys.path:
 
 # An engine move is shown no sooner than this after it became the engine's
 # turn, so moves stay visible (an instant reply is hard to follow).
-ENGINE_MIN_MOVE_TIME = 0.4  # seconds
+ENGINE_MIN_MOVE_TIME = 0.0  # seconds # 0.0 to show speed of calculation
 
 
 # --- Loading engines ---------------------------------------------------------
@@ -103,6 +103,8 @@ class Players:
             source = engine.removesuffix(".py")
             engine = load_engine(source)
         colour = parse_colour(colour)
+        if engine is not None:
+            engine.colour = colour  # tell the engine which side it plays (Piece.WHITE/BLACK)
         self._engines[colour] = engine
         self._sources[colour] = source
 
@@ -122,6 +124,10 @@ class Players:
     def label(self, colour: int) -> str:
         engine = self._engines[colour]
         return "Human" if engine is None else str(engine.name)
+
+    def evaluation(self, colour: int):
+        """The engine's optional `eval` attribute (shown beside its menu), or None."""
+        return getattr(self._engines[colour], "eval", None)
 
 
 # --- Running engines in the game ---------------------------------------------
@@ -212,6 +218,8 @@ def play_game(white, black, fen: str = STARTING_FEN, max_moves: int | None = Non
     """
     board = Board.from_fen(fen)
     engines = {Piece.WHITE: white, Piece.BLACK: black}
+    for colour, engine in engines.items():
+        engine.colour = colour  # as Players.set does in the window
     while not board.is_game_over():
         if max_moves is not None and board.fullmove_number > max_moves:
             return "1/2-1/2", board

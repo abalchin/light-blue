@@ -15,6 +15,14 @@ An engine file must define a class called `Engine` with:
 
 That's all. The class is created with no arguments: Engine().
 
+Two optional extras:
+
+    colour                            set BY THE GAME to Piece.WHITE or Piece.BLACK,
+                                      the side this engine plays
+    eval                              set it yourself in choose_move (a number or
+                                      text) and the window shows it beside the
+                                      engine's player menu, e.g. "Eval  +1.00"
+
 `choose_move` is only called when it is this engine's turn and the game is not
 over, so there is always at least one legal move. The move you return must be
 one of board.legal_moves(): anything else is rejected, the error is printed in

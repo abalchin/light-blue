@@ -8,7 +8,7 @@ import pygame
 from board import STARTING_FEN, Board
 from console import poll_debug_request, shutdown_console, start_console
 from dropdown import Dropdown
-from move_panel import MovePanel
+from move_panel import BUTTON_TEXT, NUMBER_COLOUR, MovePanel
 from pgn import PgnGame, load_game, read_pgn_file, save_game
 from piece import Move, Piece
 from players import EngineRunner, Players, available_engines, colour_name, take_back
@@ -54,6 +54,9 @@ PICKER_DIM = (0, 0, 0, 110)  # darkens the board while choosing
 PICKER_BG = (245, 245, 245)
 PICKER_HOVER = (255, 214, 80)
 PROMOTION_CHOICES = (Piece.QUEEN, Piece.KNIGHT, Piece.ROOK, Piece.BISHOP)
+
+# Engine evaluation beside its player menu (an engine's optional `eval` attribute)
+EVAL_GAP = SQUARE_SIZE // 32  # space between the menu box and the evaluation
 
 # Status line above the board
 STATUS_COLOR = (215, 217, 222)
@@ -449,9 +452,29 @@ class PlayerMenus:
         return False
 
     def draw(self, screen: pygame.Surface, players: Players, mouse) -> None:
-        """The two closed boxes ("Black   Stockfish  v")."""
+        """The two closed boxes ("Black   Stockfish  v"), and each engine's evaluation."""
         for menu, colour in self.sides():
             menu.draw_box(screen, mouse, colour_name(colour), players.label(colour))
+        (top, top_colour), (bottom, bottom_colour) = self.sides()
+        self._draw_eval(screen, players.evaluation(top_colour), top, above=True)
+        self._draw_eval(screen, players.evaluation(bottom_colour), bottom, above=False)
+
+    @staticmethod
+    def _draw_eval(screen: pygame.Surface, evaluation, menu: Dropdown, above: bool) -> None:
+        """An engine's `eval` ("Eval  +1.00"), right-aligned just above the top
+        menu or just below the bottom one. Nothing for humans or engines without one."""
+        if evaluation is None:
+            return
+        if isinstance(evaluation, (int, float)) and not isinstance(evaluation, bool):
+            evaluation = f"{evaluation:+.2f}"
+        font = menu.font
+        label = font.render("Eval", True, NUMBER_COLOUR)
+        value = font.render(str(evaluation), True, BUTTON_TEXT)
+        gap = EVAL_GAP
+        y = menu.rect.top - gap - value.get_height() if above else menu.rect.bottom + gap
+        value_rect = value.get_rect(topright=(menu.rect.right - menu.pad * 2, y))
+        screen.blit(value, value_rect)
+        screen.blit(label, label.get_rect(topright=(value_rect.left - menu.pad * 3, y)))
 
     def draw_open_list(self, screen: pygame.Surface, players: Players, mouse) -> None:
         """The open menu's list, if any: drawn last, on top of everything."""
