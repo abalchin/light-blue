@@ -99,6 +99,7 @@ DEBUGGING
 """
 
 # Standard library imports go first, as usual.
+import math
 import random
 
 # Project imports. Engines are run with the project folder on the import path,
@@ -114,10 +115,9 @@ PIECE_VALUES = {
     Piece.QUEEN: 900
 }
 
-def count_material(board: Board, colour: int) -> int:
+def count_material(board: Board, colour: int) -> float:
 
     material = 0
-
     pieces = board.pieces
 
     for piece_name, value in PIECE_VALUES.items():
@@ -137,6 +137,26 @@ def evaluation(board: Board) -> int:
 
     evaluation = white_material - black_material
 
+    return evaluation
+
+def search(board: Board, depth: int):
+
+    # check number of moves available, if zero, know it is checkmate and 
+    # return an evaluation of +infinity or -infinity depending on which side
+    # got checkmated. 
+    # (Done before the depth check, so a mate is also seen at depth 0.)
+    moves = board.legal_moves()
+    if len(moves) == 0:
+        if board.in_check():
+            # The side to move has been checkmated. evaluation() is White minus
+            # Black, so White being mated is -infinity, Black being mated +infinity.
+            return -math.inf if board.side_to_move == Piece.WHITE else math.inf
+        # No moves but not in check: stalemate, which is a draw.
+        return 0
+
+    if depth==0:
+        return evaluation(board)
+    
     return evaluation
 
 
@@ -178,13 +198,15 @@ class Engine:
         # Every legal move for the side to move. There is always at least one,
         # because choose_move is never called once the game is over.
         # Shuffled so that moves with equal scores are chosen at random.
+
         moves = list(board.legal_moves())
         self.rng.shuffle(moves)
         move_to_make = moves[0]
 
         # The position's evaluation (White minus Black). The game shows
         # self.eval beside this engine's player menu.
-        self.eval = evaluation(board)
+        self.eval = search(board, depth=0)
+        #self.eval = evaluation(board)
         # The same from our own side's point of view (positive = good for us):
         # this is what the engine chooses moves by.
         self.score = -self.eval if self.colour == Piece.BLACK else self.eval

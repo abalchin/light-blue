@@ -435,7 +435,9 @@ The rules an engine can rely on:
   shows it beside that engine's player menu, e.g. `Eval  +1.00` (above the top
   menu, below the bottom one). Engine Zero shows its material evaluation
   (White minus Black) this way, and keeps `self.score`, the same value from its
-  own side's point of view, for choosing moves.
+  own side's point of view, for choosing moves. Infinite values show as `+∞` /
+  `-∞`, and on checkmate the window shows `+∞` (White won) or `-∞` (Black won)
+  for every engine with an `eval`, since no engine moves once the game is over.
 
 ### Playing and testing engines
 

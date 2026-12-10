@@ -1,5 +1,6 @@
 """Chess GUI - a window that displays the chessboard on a dark background."""
 
+import math
 import os
 from functools import cache
 
@@ -451,22 +452,30 @@ class PlayerMenus:
                 return True
         return False
 
-    def draw(self, screen: pygame.Surface, players: Players, mouse) -> None:
+    def draw(self, screen: pygame.Surface, board: Board, players: Players, mouse) -> None:
         """The two closed boxes ("Black   Stockfish  v"), and each engine's evaluation."""
         for menu, colour in self.sides():
             menu.draw_box(screen, mouse, colour_name(colour), players.label(colour))
         (top, top_colour), (bottom, bottom_colour) = self.sides()
-        self._draw_eval(screen, players.evaluation(top_colour), top, above=True)
-        self._draw_eval(screen, players.evaluation(bottom_colour), bottom, above=False)
+        self._draw_eval(screen, board, players.evaluation(top_colour), top, above=True)
+        self._draw_eval(screen, board, players.evaluation(bottom_colour), bottom, above=False)
 
     @staticmethod
-    def _draw_eval(screen: pygame.Surface, evaluation, menu: Dropdown, above: bool) -> None:
+    def _draw_eval(screen: pygame.Surface, board: Board, evaluation, menu: Dropdown,
+                   above: bool) -> None:
         """An engine's `eval` ("Eval  +1.00"), right-aligned just above the top
-        menu or just below the bottom one. Nothing for humans or engines without one."""
+        menu or just below the bottom one. Nothing for humans or engines without one.
+        On checkmate it shows +∞ (White won) or -∞ (Black won): no engine is asked
+        to move once the game is over, so its own `eval` would be out of date."""
         if evaluation is None:
             return
+        if board.status() == "checkmate":
+            evaluation = -math.inf if board.side_to_move == Piece.WHITE else math.inf
         if isinstance(evaluation, (int, float)) and not isinstance(evaluation, bool):
-            evaluation = f"{evaluation:+.2f}"
+            if math.isinf(evaluation):
+                evaluation = "+\u221e" if evaluation > 0 else "-\u221e"  # +∞ / -∞
+            else:
+                evaluation = f"{evaluation:+.2f}"
         font = menu.font
         label = font.render("Eval", True, NUMBER_COLOUR)
         value = font.render(str(evaluation), True, BUTTON_TEXT)
@@ -687,7 +696,7 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
         draw_coordinates(screen, font)
         draw_status(screen, board, status_font)
         draw_turn_indicator(screen, board)
-        menus.draw(screen, players, mouse)
+        menus.draw(screen, board, players, mouse)
         panel.draw(screen, board, mouse)
         draw_game_highlights(screen, board)
         if drag:
