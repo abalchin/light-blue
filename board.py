@@ -468,6 +468,13 @@ class Board:
         """Moves played since the position was loaded or edited, oldest first."""
         return [entry[0] for entry in self._undo]
 
+    @property
+    def position_hashes(self) -> list[int]:
+        """Hashes of every position from the start up to the one shown, oldest
+        first (the last one is self.hash). Each undo entry keeps the hash from
+        before its move."""
+        return [entry[9] for entry in self._undo] + [self.hash]
+
     # --- Browsing the game ---------------------------------------------------
     @property
     def game_moves(self) -> list[Move]:

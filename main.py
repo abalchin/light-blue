@@ -12,7 +12,7 @@ from dropdown import Dropdown
 from move_panel import BUTTON_TEXT, NUMBER_COLOUR, MovePanel
 from pgn import PgnGame, load_game, read_pgn_file, save_game
 from piece import Move, Piece
-from players import EngineRunner, Players, available_engines, colour_name, take_back
+from players import EngineRunner, EvalHistory, Players, available_engines, colour_name, take_back
 
 # --- Configuration -----------------------------------------------------------
 BOARD_SIZE = 8
@@ -452,13 +452,16 @@ class PlayerMenus:
                 return True
         return False
 
-    def draw(self, screen: pygame.Surface, board: Board, players: Players, mouse) -> None:
-        """The two closed boxes ("Black   Stockfish  v"), and each engine's evaluation."""
+    def draw(self, screen: pygame.Surface, board: Board, players: Players,
+             evals: EvalHistory, mouse) -> None:
+        """The two closed boxes ("Black   Stockfish  v"), and each engine's
+        evaluation of the position shown (looked up in `evals`, so browsing
+        back through the game shows the evaluations from then)."""
         for menu, colour in self.sides():
             menu.draw_box(screen, mouse, colour_name(colour), players.label(colour))
-        (top, top_colour), (bottom, bottom_colour) = self.sides()
-        self._draw_eval(screen, board, players.evaluation(top_colour), top, above=True)
-        self._draw_eval(screen, board, players.evaluation(bottom_colour), bottom, above=False)
+        for (menu, colour), above in zip(self.sides(), (True, False)):
+            value = None if players.is_human(colour) else evals.lookup(board, colour)
+            self._draw_eval(screen, board, value, menu, above=above)
 
     @staticmethod
     def _draw_eval(screen: pygame.Surface, board: Board, evaluation, menu: Dropdown,
@@ -609,7 +612,8 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
     players = Players()
     players.set(Piece.WHITE, white)
     players.set(Piece.BLACK, black)
-    engine_runner = EngineRunner()  # thinks for engine players in the background
+    evals = EvalHistory()  # each engine's evaluation per position, for browsing
+    engine_runner = EngineRunner(evals)  # thinks for engine players in the background
 
     start_console(board, players)  # live Python prompt in the terminal (see CONSOLE.md)
 
@@ -696,7 +700,7 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
         draw_coordinates(screen, font)
         draw_status(screen, board, status_font)
         draw_turn_indicator(screen, board)
-        menus.draw(screen, board, players, mouse)
+        menus.draw(screen, board, players, evals, mouse)
         panel.draw(screen, board, mouse)
         draw_game_highlights(screen, board)
         if drag:

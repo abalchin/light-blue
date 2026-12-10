@@ -438,6 +438,11 @@ The rules an engine can rely on:
   own side's point of view, for choosing moves. Infinite values show as `+∞` /
   `-∞`, and on checkmate the window shows `+∞` (White won) or `-∞` (Black won)
   for every engine with an `eval`, since no engine moves once the game is over.
+- The window keeps every evaluation an engine makes, stored by position, as
+  soon as it has finished thinking. Browsing back through the game (← / →,
+  Home / End, the move list) shows each engine's evaluation **of the position
+  shown**. In a position where it was the other side's turn, an engine shows
+  its latest earlier evaluation. Nothing is recomputed while browsing.
 
 ### Playing and testing engines
 

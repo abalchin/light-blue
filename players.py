@@ -125,9 +125,38 @@ class Players:
         engine = self._engines[colour]
         return "Human" if engine is None else str(engine.name)
 
-    def evaluation(self, colour: int):
-        """The engine's optional `eval` attribute (shown beside its menu), or None."""
-        return getattr(self._engines[colour], "eval", None)
+
+# --- Evaluations through the game --------------------------------------------
+class EvalHistory:
+    """Each side's engine evaluation (its `eval` attribute) for every position it
+    has played a move from, kept so the window can show the evaluation of the
+    position being looked at, also while browsing back through the game,
+    without asking the engine again.
+
+        history.record(board, colour, value)  # just before that engine's move is played
+        history.lookup(board, colour)         # for the position on `board`, or None
+
+    Values are stored by position (board.hash) in a dict per side, so looking one
+    up is instant, and a position reached again keeps its evaluation.
+    """
+
+    def __init__(self) -> None:
+        self._values: dict[int, dict[int, object]] = {Piece.WHITE: {}, Piece.BLACK: {}}
+
+    def record(self, board: Board, colour: int, value) -> None:
+        """Store `colour`'s evaluation of the position on `board` (None: nothing to store)."""
+        if value is not None:
+            self._values[colour][board.hash] = value
+
+    def lookup(self, board: Board, colour: int):
+        """`colour`'s evaluation of the position on `board`. If it has none for
+        this position (e.g. it's the other side's turn), the latest one from an
+        earlier position in this game; None if there is none at all."""
+        values = self._values[colour]
+        for position in reversed(board.position_hashes):  # this position first
+            if position in values:
+                return values[position]
+        return None
 
 
 # --- Running engines in the game ---------------------------------------------
@@ -139,12 +168,17 @@ class EngineRunner:
     ready (and ENGINE_MIN_MOVE_TIME has passed). If the position changes while
     an engine is thinking (undo, a FEN loaded from the console ...), the stale
     answer is thrown away and the engine is asked again.
+
+    Given an EvalHistory, it stores each engine's `eval` for the position as soon
+    as the engine has finished thinking about it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, evals: EvalHistory | None = None) -> None:
+        self.evals = evals
         self._job_key = None  # the position the current job is for
         self._job_started = 0.0
-        self._result: tuple | None = None  # (key, move or None, error text or None)
+        # (key, move or None, error text or None, the engine's eval afterwards)
+        self._result: tuple | None = None
         self._lock = threading.Lock()
 
     def update(self, board: Board, players: Players) -> Move | None:
@@ -164,10 +198,12 @@ class EngineRunner:
             result = self._result
         if result is None or result[0] != key:
             return None  # still thinking
+        _, move, error, evaluation = result
+        if self.evals is not None and error is None:
+            self.evals.record(board, colour, evaluation)  # shown from now on
         if time.monotonic() - self._job_started < ENGINE_MIN_MOVE_TIME:
             return None  # ready, but let the position be seen first
 
-        _, move, error = result
         self._job_key = None
         if error is None and move not in board.legal_moves():
             error = f"returned {move!r}, which is not a legal move here ({board.to_fen()})"
@@ -186,9 +222,10 @@ class EngineRunner:
 
         def think() -> None:
             try:
-                outcome = (key, engine.choose_move(board), None)
+                move = engine.choose_move(board)
+                outcome = (key, move, None, getattr(engine, "eval", None))
             except Exception:
-                outcome = (key, None, "raised an error:\n" + traceback.format_exc())
+                outcome = (key, None, "raised an error:\n" + traceback.format_exc(), None)
             with self._lock:
                 if self._job_key == key:  # ignore answers for positions we've left
                     self._result = outcome
