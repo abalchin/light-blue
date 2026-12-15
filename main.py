@@ -2,6 +2,7 @@
 
 import math
 import os
+from collections import Counter
 from functools import cache
 
 import pygame
@@ -58,6 +59,15 @@ PROMOTION_CHOICES = (Piece.QUEEN, Piece.KNIGHT, Piece.ROOK, Piece.BISHOP)
 
 # Engine evaluation beside its player menu (an engine's optional `eval` attribute)
 EVAL_GAP = SQUARE_SIZE // 32  # space between the menu box and the evaluation
+
+# Captured pieces: small piece icons in a line just above the board, captured
+# white pieces from its left edge and captured black pieces from its right edge
+# ("<knight> <pawn>×3")
+CAPTURED_ICON_SIZE = SQUARE_SIZE // 4
+CAPTURED_GAP = SQUARE_SIZE // 16  # between the board's frame and the icons
+CAPTURED_COUNT_FONT_SIZE = max(10, MOVE_FONT_SIZE * 7 // 8)  # the "×3"
+CAPTURED_ORDER = (Piece.PAWN, Piece.KNIGHT, Piece.BISHOP, Piece.ROOK, Piece.QUEEN)
+CAPTURED_BLACK_OUTLINE = (150, 152, 158)  # keeps black icons visible on the dark background
 
 # Status line above the board
 STATUS_COLOR = (215, 217, 222)
@@ -142,6 +152,42 @@ def _piece_image(piece: int) -> pygame.Surface:
     image = pygame.image.load(svg_path)
 
     return pygame.transform.smoothscale(image, (PIECE_SIZE, PIECE_SIZE))
+
+
+@cache
+def _small_piece_image(piece: int, size: int) -> pygame.Surface:
+    """A piece drawn straight from its SVG at `size` pixels, so it stays sharp."""
+    svg_path = os.getcwd() + f"/PieceImages/{Piece.name(piece)}.svg"
+    try:
+        return pygame.image.load_sized_svg(svg_path, (size, size))
+    except (AttributeError, pygame.error):  # no SVG sizing: scale the board image down
+        return pygame.transform.smoothscale(_piece_image(piece), (size, size))
+
+
+@cache
+def _captured_icon(piece: int, size: int) -> pygame.Surface:
+    """A small piece icon for the captured-pieces line. Black pieces get a thin
+    light outline (they'd be nearly invisible on the background otherwise)."""
+    icon = _small_piece_image(piece, size)
+    if Piece.colour(piece) != Piece.BLACK:
+        return icon
+    w = max(1, size // 24)  # outline width
+    silhouette = pygame.mask.from_surface(icon).to_surface(
+        setcolor=(*CAPTURED_BLACK_OUTLINE, 255), unsetcolor=(0, 0, 0, 0))
+    outlined = pygame.Surface((size + 2 * w, size + 2 * w), pygame.SRCALPHA)
+    for dx in (-w, 0, w):
+        for dy in (-w, 0, w):
+            outlined.blit(silhouette, (w + dx, w + dy))
+    outlined.blit(icon, (w, w))
+    return outlined
+
+
+def captured_counts(board: Board, colour: int) -> list[tuple[int, int]]:
+    """(piece, how many) for each kind of `colour`'s pieces captured in the game
+    up to the position shown, pawns first and queens last."""
+    counts = Counter(p for p in board.captured_pieces if Piece.colour(p) == colour)
+    return [(colour | kind, counts[colour | kind]) for kind in CAPTURED_ORDER
+            if counts[colour | kind]]
 
 
 # Which way round the board is drawn: False = White at the bottom (a1 bottom-left),
@@ -363,6 +409,36 @@ def status_text(board: Board) -> str:
     return "Check" if board.in_check() else ""
 
 
+@cache
+def _count_image(count: int) -> pygame.Surface:
+    """The "×3" drawn after a captured piece's icon."""
+    font = pygame.font.SysFont("dejavusans,arial,helvetica", CAPTURED_COUNT_FONT_SIZE)
+    return font.render(f"\u00d7{count}", True, LABEL_COLOR)
+
+
+def draw_captured(screen: pygame.Surface, board: Board) -> None:
+    """The pieces captured so far (up to the position shown), as icons in a line
+    just above the board: white pieces from the board's left edge, black pieces
+    up to its right edge. Several of a kind show once with a count ("<pawn>×3")."""
+    ox, oy = BOARD_ORIGIN
+    centre_y = oy - BORDER_WIDTH - CAPTURED_GAP - CAPTURED_ICON_SIZE // 2
+    for colour, edge, from_right in ((Piece.WHITE, ox, False),
+                                     (Piece.BLACK, ox + BOARD_PX, True)):
+        images = []  # (surface, space after it)
+        for piece, count in captured_counts(board, colour):
+            images.append([_captured_icon(piece, CAPTURED_ICON_SIZE), 0])
+            if count > 1:
+                images.append([_count_image(count), 0])
+            images[-1][1] = CAPTURED_ICON_SIZE // 4  # between kinds
+        if not images:
+            continue
+        images[-1][1] = 0
+        x = edge - sum(image.get_width() + space for image, space in images) if from_right else edge
+        for image, space in images:
+            screen.blit(image, image.get_rect(midleft=(x, centre_y)))
+            x += image.get_width() + space
+
+
 def draw_status(screen: pygame.Surface, board: Board, font: pygame.font.Font) -> None:
     """One line above the board for check, checkmate or a draw."""
     message = status_text(board)
@@ -454,7 +530,7 @@ class PlayerMenus:
 
     def draw(self, screen: pygame.Surface, board: Board, players: Players,
              evals: EvalHistory, mouse) -> None:
-        """The two closed boxes ("Black   Stockfish  v"), and each engine's
+        """The two closed boxes ("Black   Stockfish  v"), each engine's
         evaluation of the position shown (looked up in `evals`, so browsing
         back through the game shows the evaluations from then)."""
         for menu, colour in self.sides():
@@ -699,6 +775,7 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
         draw_board(screen)
         draw_coordinates(screen, font)
         draw_status(screen, board, status_font)
+        draw_captured(screen, board)
         draw_turn_indicator(screen, board)
         menus.draw(screen, board, players, evals, mouse)
         panel.draw(screen, board, mouse)

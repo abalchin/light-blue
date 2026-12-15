@@ -94,6 +94,7 @@ python main.py --help                                       # lists the engines
 | Save PGN button, or Ctrl+S | Save the game to `games/` |
 | Flip Board button, or Ctrl+F | Turn the board around (Black at the bottom); the coordinates and player menus follow |
 | Player menu ("Black   Human ▾") | Choose who plays that side: Human or any engine in `engines/`. Esc, right-click or clicking elsewhere closes it |
+| Above the board | Icons of the pieces captured so far: white pieces from the board's left edge, black pieces up to its right edge. Several of a kind show once with a count (`♟×3`). They follow the position shown, so browsing back shows the captures up to then |
 | New Game button, or Ctrl+N | Reset to the starting position and clear the move list (unsaved moves are lost) |
 | Esc / close window | Quit |
 
@@ -596,6 +597,16 @@ restart. The top menu opens downwards over the move list and the bottom one
 opens upwards. Choosing an option calls `set_player`, which loads the engine
 fresh. If the file has an error, the traceback is printed and the side is left
 as it was. The open list is drawn last, on top of everything.
+
+**Captured pieces** are drawn just above the board by `draw_captured`, from
+`board.captured_pieces` (the piece each move in the history captured, so
+promotions and FEN start positions are handled, and browsing just works) via
+`captured_counts(board, colour)`. Captured white pieces start at the board's
+left edge and captured black pieces end at its right edge, each in the order
+pawn, knight, bishop, rook, queen. Icons (`CAPTURED_ICON_SIZE`) are loaded from
+the SVGs at that size (`_small_piece_image`), and black ones get a thin grey
+outline (`_captured_icon`) so they show on the dark background. The status line
+("Check", "Checkmate …") is centred higher up in the same margin.
 
 `square_rect(square)` converts a square index to its on-screen `pygame.Rect`;
 `square_at(pos)` does the reverse (window pixel → square index, or `None`).

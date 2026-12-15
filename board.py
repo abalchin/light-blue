@@ -469,6 +469,12 @@ class Board:
         return [entry[0] for entry in self._undo]
 
     @property
+    def captured_pieces(self) -> list[int]:
+        """Pieces captured in the game up to the position shown, in the order they
+        were taken (each undo entry keeps the piece its move captured, 0 for none)."""
+        return [entry[2] for entry in self._undo if entry[2]]
+
+    @property
     def position_hashes(self) -> list[int]:
         """Hashes of every position from the start up to the one shown, oldest
         first (the last one is self.hash). Each undo entry keeps the hash from
