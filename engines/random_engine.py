@@ -15,13 +15,34 @@ An engine file must define a class called `Engine` with:
 
 That's all. The class is created with no arguments: Engine().
 
-Two optional extras:
+Optional extras:
 
     colour                            set BY THE GAME to Piece.WHITE or Piece.BLACK,
                                       the side this engine plays
     eval                              set it yourself in choose_move (a number or
                                       text) and the window shows it beside the
                                       engine's player menu, e.g. "Eval  +1.00"
+    info                              set it yourself in choose_move to a NEW
+                                      players.SearchInfo each time, and the
+                                      window's analysis box (above the move list)
+                                      shows it:
+
+        from players import SearchInfo
+        self.info = SearchInfo(
+            depth=3,          # plies searched ahead
+            nodes=12345,      # positions searched
+            time=0.25,        # seconds taken
+            lines=[           # the best line (the window shows the first one)
+                (0.5, [move, reply, ...]),   # (evaluation, moves); evaluation from
+            ],                               # White's point of view, or None
+        )
+
+    The line starts from the position choose_move was given. The window shows it
+    in SAN ("12. Nf3 Nc6 13. Bb5") on up to 2 rows of text, no longer than
+    `depth` moves, and stops it early at any move that isn't legal. The box only
+    appears when an engine plays, and can be hidden with its button. This engine
+    shows the minimum: the move it picked, with no evaluation.
+    engines/engine_zero.py shows a search's best line (its search() collects it).
 
 `choose_move` is only called when it is this engine's turn and the game is not
 over, so there is always at least one legal move. The move you return must be
@@ -108,11 +129,13 @@ DEBUGGING
 
 # Standard library imports go first, as usual.
 import random
+import time
 
 # Project imports. Engines are run with the project folder on the import path,
 # so board.py and piece.py can be imported directly by name.
 from board import Board
 from piece import Move
+from players import SearchInfo  # optional: for the window's analysis box
 
 
 class Engine:
@@ -146,10 +169,21 @@ class Engine:
         evaluate the result, take it back (board.unmake_move) and pick the
         best. This one just picks any legal move at random.
         """
+        start = time.perf_counter()
+
         # Every legal move for the side to move. There is always at least one,
         # because choose_move is never called once the game is over.
         moves = board.legal_moves()
 
-        # Pick one, each equally likely, and return it. The game checks it is
-        # legal, waits a moment so you can see it, and plays it on the real board.
-        return self.rng.choice(moves)
+        # Pick one, each equally likely.
+        move = self.rng.choice(moves)
+
+        # Optional: tell the window what the engine did, for its analysis box.
+        # No search here: one position looked at, and one "line" (the move
+        # picked) with no evaluation.
+        self.info = SearchInfo(depth=0, nodes=1, time=time.perf_counter() - start,
+                               lines=[(None, [move])])
+
+        # The game checks it is legal, waits a moment so you can see it, and
+        # plays it on the real board.
+        return move

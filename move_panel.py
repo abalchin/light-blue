@@ -7,7 +7,9 @@ go_forward() and go_to(). So moves made from the console or by an engine show
 up here too.
 
     panel = MovePanel(rect, font)
-    action = panel.handle_event(event, board)   # None, "navigate", "save", "flip" or "new game"
+    panel.configure(rect, toggle=True, analysis_on=True)  # each frame: size, Analysis button
+    action = panel.handle_event(event, board)   # None, "navigate", "save", "analysis",
+                                                # "flip" or "new game"
     panel.draw(screen, board, mouse)
 """
 
@@ -49,23 +51,43 @@ def _text(font: pygame.font.Font, text: str, colour: tuple[int, int, int]) -> py
 
 class MovePanel:
     def __init__(self, rect: pygame.Rect, font: pygame.font.Font) -> None:
-        self.rect = pygame.Rect(rect)
         self.font = font
         self.row_height = round(font.get_linesize() * 1.45)
         self.radius = max(4, self.row_height // 6)
-        pad = max(4, self.row_height // 5)
-        self.pad = pad
+        self.pad = max(4, self.row_height // 5)
+        self.analysis_on = True  # what the Analysis button says (main keeps the state)
+        self._layout(rect, toggle=False)
 
-        # Layout, top to bottom: move list, [back] [forward], [Save PGN],
-        # [Flip Board], [New Game]
+        self.scroll = 0  # pixels scrolled down from the top of the list
+        self._seen = None  # (ply, number of moves) last frame, to follow changes
+        self._message: tuple[str, tuple, float] | None = None  # save feedback
+
+        # SAN for each move, updated incrementally as the game changes
+        self._san_start = None
+        self._san_moves: list = []
+        self._sans: list[str] = []
+        self._san_board: Board | None = None
+
+    # --- Layout ------------------------------------------------------------
+    def _layout(self, rect: pygame.Rect, toggle: bool) -> None:
+        """Place everything in `rect`, top to bottom: move list, [back] [forward],
+        [Save PGN] (shared with [Show/Hide Analysis] if `toggle`), [Flip Board],
+        [New Game]. Without the toggle it's the original layout."""
+        self.rect = pygame.Rect(rect)
+        self.toggle = toggle
+        pad = self.pad
         button_height = round(self.row_height * 1.3)
-        bottom = self.rect.bottom
         step = button_height + pad * 2  # one button plus the gap above it
-        self.new_game_rect = pygame.Rect(self.rect.x, bottom - button_height, self.rect.w, button_height)
+        half = (self.rect.w - pad * 2) // 2  # two buttons side by side
+        self.new_game_rect = pygame.Rect(self.rect.x, self.rect.bottom - button_height,
+                                         self.rect.w, button_height)
         self.flip_rect = self.new_game_rect.move(0, -step)
         self.save_rect = self.flip_rect.move(0, -step)
+        self.analysis_rect = None
+        if toggle:
+            self.analysis_rect = pygame.Rect(self.rect.right - half, self.save_rect.y, half, button_height)
+            self.save_rect.w = half
         nav_y = self.save_rect.y - pad * 2 - button_height
-        half = (self.rect.w - pad * 2) // 2
         self.back_rect = pygame.Rect(self.rect.x, nav_y, half, button_height)
         self.forward_rect = pygame.Rect(self.rect.right - half, nav_y, half, button_height)
         self.list_rect = pygame.Rect(self.rect.x, self.rect.y, self.rect.w, nav_y - pad * 2 - self.rect.y)
@@ -81,15 +103,14 @@ class MovePanel:
             (inner.x + number_w + move_w, move_w),
         )
 
-        self.scroll = 0  # pixels scrolled down from the top of the list
-        self._seen = None  # (ply, number of moves) last frame, to follow changes
-        self._message: tuple[str, tuple, float] | None = None  # save feedback
-
-        # SAN for each move, updated incrementally as the game changes
-        self._san_start = None
-        self._san_moves: list = []
-        self._sans: list[str] = []
-        self._san_board: Board | None = None
+    def configure(self, rect: pygame.Rect, toggle: bool, analysis_on: bool) -> None:
+        """Call each frame: the panel's area, whether the Show/Hide Analysis
+        button is there (beside Save PGN), and which way it reads. Re-lays out
+        only when something changed; the scroll position and SAN are kept."""
+        self.analysis_on = analysis_on
+        if pygame.Rect(rect) != self.rect or toggle != self.toggle:
+            self._layout(rect, toggle)
+            self._seen = None  # bring the current move into view in the new size
 
     # --- The game's moves ------------------------------------------------
     def _update_sans(self, board: Board) -> list[str]:
@@ -166,14 +187,15 @@ class MovePanel:
             or (self.back_rect.collidepoint(mouse) and board.ply > 0)
             or (self.forward_rect.collidepoint(mouse) and board.browsing)
             or self.save_rect.collidepoint(mouse)
+            or (self.analysis_rect is not None and self.analysis_rect.collidepoint(mouse))
             or self.flip_rect.collidepoint(mouse)
             or self.new_game_rect.collidepoint(mouse)
         )
 
     def handle_event(self, event: pygame.event.Event, board: Board) -> str | None:
         """React to the mouse. Returns "navigate" if the board was stepped to
-        another position, or "save" / "flip" / "new game" for the Save PGN,
-        Flip Board and New Game buttons, otherwise None."""
+        another position, or "save" / "analysis" / "flip" / "new game" for the
+        Save PGN, Show/Hide Analysis, Flip Board and New Game buttons, otherwise None."""
         if event.type == pygame.MOUSEWHEEL:
             if self.list_rect.collidepoint(pygame.mouse.get_pos()):
                 self.scroll -= event.y * self.row_height
@@ -187,6 +209,8 @@ class MovePanel:
             return "navigate" if board.go_forward() else None
         if self.save_rect.collidepoint(event.pos):
             return "save"
+        if self.analysis_rect is not None and self.analysis_rect.collidepoint(event.pos):
+            return "analysis"
         if self.flip_rect.collidepoint(event.pos):
             return "flip"
         if self.new_game_rect.collidepoint(event.pos):
@@ -219,6 +243,9 @@ class MovePanel:
         self._draw_button(screen, self.back_rect, mouse, board.ply > 0, arrow=-1)
         self._draw_button(screen, self.forward_rect, mouse, board.browsing, arrow=1)
         self._draw_save_button(screen, mouse)
+        if self.analysis_rect is not None:
+            label = "Hide Analysis" if self.analysis_on else "Show Analysis"
+            self._draw_text_button(screen, self.analysis_rect, mouse, label)
         self._draw_text_button(screen, self.flip_rect, mouse, "Flip Board")
         self._draw_text_button(screen, self.new_game_rect, mouse, "New Game")
 

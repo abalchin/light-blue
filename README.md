@@ -94,6 +94,8 @@ python main.py --help                                       # lists the engines
 | Save PGN button, or Ctrl+S | Save the game to `games/` |
 | Flip Board button, or Ctrl+F | Turn the board around (Black at the bottom); the coordinates and player menus follow |
 | Player menu ("Black   Human ▾") | Choose who plays that side: Human or any engine in `engines/`. Esc, right-click or clicking elsewhere closes it |
+| Engine analysis box (above the move list) | The search behind the position shown: engine and side, depth, positions searched, time taken, and its best line in SAN with its evaluation (White's point of view), on up to 2 rows and no longer than the depth. Filled by engines that set `self.info` (see below); while browsing it shows the analysis from then. Only there when an engine plays |
+| Show / Hide Analysis button (beside Save PGN) | Show or hide the analysis box. Hidden, or with two humans, the window is laid out as before the box existed: the move list at full height, and with two humans Save PGN at full width and no button |
 | Above the board | Icons of the pieces captured so far: white pieces from the board's left edge, black pieces up to its right edge. Several of a kind show once with a count (`♟×3`). They follow the position shown, so browsing back shows the captures up to then |
 | New Game button, or Ctrl+N | Reset to the starting position and clear the move list (unsaved moves are lost) |
 | Esc / close window | Quit |
@@ -439,6 +441,16 @@ The rules an engine can rely on:
   own side's point of view, for choosing moves. Infinite values show as `+∞` /
   `-∞`, and on checkmate the window shows `+∞` (White won) or `-∞` (Black won)
   for every engine with an `eval`, since no engine moves once the game is over.
+- Optional: set `self.info` to a new `players.SearchInfo(depth, nodes, time,
+  lines)` in `choose_move`, and the **analysis box** above the move list shows
+  it. `lines` is a list of `(evaluation, moves)`, best first; the box shows
+  the first. Each evaluation is from White's point of view, or `None`. The
+  moves start from the position `choose_move` was given. The window converts
+  them to SAN, shows at most `depth` moves on at most 2 rows (ending in "…" if
+  longer), and cuts a line short at any illegal move. `random_engine.py` shows
+  the minimum (its one move, no evaluation). Engine Zero's `search()` takes
+  optional `line` (filled with the best line found) and `info` (counts
+  positions). Collecting them costs about 2% of search time.
 - The window keeps every evaluation an engine makes, stored by position, as
   soon as it has finished thinking. Browsing back through the game (← / →,
   Home / End, the move list) shows each engine's evaluation **of the position
@@ -583,8 +595,20 @@ SAN generation and parsing were checked by converting every legal move in
    the pieces) and **`draw_held_piece`**. While choosing a promotion:
    **`draw_promotion_picker`**.
 
+The **engine analysis box** (`AnalysisPanel` in `analysis_panel.py`) sits right
+of the board from its second row (`analysis_panel_rect(font)`, as tall as
+`AnalysisPanel.height_for(font)` needs), with the **move list** below it. It is
+only drawn when an engine plays and the Show/Hide Analysis button has it on;
+each frame `main` works this out and calls `panel.configure(...)`, which lays
+the move list out again (full height without the box) only when it changes. It
+draws `AnalysisHistory.lookup(board)`: the search of the position shown, or of
+the latest earlier position an engine searched. SAN for its lines is worked
+out once per analysis, not every frame. `format_eval` there is shared with the
+Eval display.
+
 The **move list** (`MovePanel` in `move_panel.py`) is drawn after the player
-menus, in `move_panel_rect()`: right of the board, between the two player menus. It
+menus, in `move_panel_rect(font, with_analysis)`: from the board's second row,
+or under the analysis box when that's shown, down to the bottom player menu. It
 reads `board.game_moves` and `board.ply` each frame (SAN is worked out only for
 new moves), so moves from the console or an engine appear too. Its colours
 are constants at the top of `move_panel.py`.

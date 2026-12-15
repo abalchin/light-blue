@@ -16,12 +16,15 @@ ready; the runner thinks in a background thread so the window never freezes.
 
 from __future__ import annotations
 
+import copy
 import importlib
 import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from board import STARTING_FEN, Board
 from piece import Move, Piece
@@ -126,6 +129,68 @@ class Players:
         return "Human" if engine is None else str(engine.name)
 
 
+# --- What an engine found ----------------------------------------------------
+@dataclass
+class SearchInfo:
+    """What an engine found while choosing its move, shown in the window's
+    analysis box. Optional: in choose_move, set a NEW one each time,
+
+        self.info = SearchInfo(depth=3, nodes=1234, time=0.05, lines=[(0.5, [move, reply, ...]), ...])
+
+    depth   how many plies ahead it searched
+    nodes   how many positions it searched
+    time    how long it took, in seconds
+    lines   its best lines, best first (the window shows the first, on up to 2
+            rows and no more than `depth` moves), each as
+            (evaluation, moves). The evaluation is from White's point of view
+            (positive = good for White, math.inf / -math.inf for a forced mate),
+            or None if the engine has none. The moves start from the position
+            choose_move was given, so the first one is a move it could play.
+    """
+
+    depth: int = 0
+    nodes: int = 0
+    time: float = 0.0
+    lines: list[tuple[float | None, list[Move]]] = field(default_factory=list)
+
+
+class Analysis(NamedTuple):
+    """A SearchInfo with what it's about: the position searched and who searched it."""
+
+    fen: str  # the position the engine was given (its lines start here)
+    colour: int  # the side the engine was playing
+    engine: str  # its name
+    info: SearchInfo
+
+
+class AnalysisHistory:
+    """Each engine's SearchInfo for every position it searched, kept by position
+    (board.hash) so the analysis box can show the search for the position being
+    looked at, also while browsing back through the game.
+
+        history.record(board, colour, engine_name, info)
+        history.lookup(board)       # Analysis for the position on `board`, or None
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[int, Analysis] = {}
+
+    def record(self, board: Board, colour: int, engine: str, info) -> None:
+        if info is not None:  # a copy, so the engine changing it later changes nothing here
+            info = copy.copy(info)
+            info.lines = list(getattr(info, "lines", []))
+            self._entries[board.hash] = Analysis(board.to_fen(), colour, engine, info)
+
+    def lookup(self, board: Board) -> Analysis | None:
+        """The search of the position on `board` or, if no engine searched it
+        (e.g. a human is to move, or the engine is still thinking), of the latest
+        earlier position in this game that was searched."""
+        for position in reversed(board.position_hashes):  # this position first
+            if position in self._entries:
+                return self._entries[position]
+        return None
+
+
 # --- Evaluations through the game --------------------------------------------
 class EvalHistory:
     """Each side's engine evaluation (its `eval` attribute) for every position it
@@ -169,16 +234,20 @@ class EngineRunner:
     an engine is thinking (undo, a FEN loaded from the console ...), the stale
     answer is thrown away and the engine is asked again.
 
-    Given an EvalHistory, it stores each engine's `eval` for the position as soon
-    as the engine has finished thinking about it.
+    Given an EvalHistory and an AnalysisHistory, it stores each engine's `eval`
+    and `info` for the position as soon as the engine has finished thinking
+    about it.
     """
 
-    def __init__(self, evals: EvalHistory | None = None) -> None:
+    def __init__(self, evals: EvalHistory | None = None,
+                 analysis: AnalysisHistory | None = None) -> None:
         self.evals = evals
+        self.analysis = analysis
         self._job_key = None  # the position the current job is for
         self._job_started = 0.0
-        # (key, move or None, error text or None, the engine's eval afterwards)
+        # (key, move or None, error text or None, the engine's eval and info afterwards)
         self._result: tuple | None = None
+        self._recorded = None  # the job whose eval and info have been stored
         self._lock = threading.Lock()
 
     def update(self, board: Board, players: Players) -> Move | None:
@@ -198,9 +267,13 @@ class EngineRunner:
             result = self._result
         if result is None or result[0] != key:
             return None  # still thinking
-        _, move, error, evaluation = result
-        if self.evals is not None and error is None:
-            self.evals.record(board, colour, evaluation)  # shown from now on
+        _, move, error, evaluation, info = result
+        if error is None and self._recorded != key:  # shown from now on
+            self._recorded = key
+            if self.evals is not None:
+                self.evals.record(board, colour, evaluation)
+            if self.analysis is not None:
+                self.analysis.record(board, colour, str(engine.name), info)
         if time.monotonic() - self._job_started < ENGINE_MIN_MOVE_TIME:
             return None  # ready, but let the position be seen first
 
@@ -218,14 +291,16 @@ class EngineRunner:
         with self._lock:
             self._job_key = key
             self._result = None
+        self._recorded = None
         self._job_started = time.monotonic()
 
         def think() -> None:
             try:
                 move = engine.choose_move(board)
-                outcome = (key, move, None, getattr(engine, "eval", None))
+                outcome = (key, move, None, getattr(engine, "eval", None),
+                           getattr(engine, "info", None))
             except Exception:
-                outcome = (key, None, "raised an error:\n" + traceback.format_exc(), None)
+                outcome = (key, None, "raised an error:\n" + traceback.format_exc(), None, None)
             with self._lock:
                 if self._job_key == key:  # ignore answers for positions we've left
                     self._result = outcome

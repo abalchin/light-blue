@@ -7,13 +7,15 @@ from functools import cache
 
 import pygame
 
+from analysis_panel import AnalysisPanel, format_eval
 from board import STARTING_FEN, Board
 from console import poll_debug_request, shutdown_console, start_console
 from dropdown import Dropdown
 from move_panel import BUTTON_TEXT, NUMBER_COLOUR, MovePanel
 from pgn import PgnGame, load_game, read_pgn_file, save_game
 from piece import Move, Piece
-from players import EngineRunner, EvalHistory, Players, available_engines, colour_name, take_back
+from players import (AnalysisHistory, EngineRunner, EvalHistory, Players, available_engines,
+                     colour_name, take_back)
 
 # --- Configuration -----------------------------------------------------------
 BOARD_SIZE = 8
@@ -28,6 +30,7 @@ BOARD_ORIGIN = (MARGIN, MARGIN)  # top-left corner of the board in the window
 # Move list to the right of the board (between the two player labels)
 PANEL_WIDTH = SQUARE_SIZE * 11 // 4
 PANEL_GAP = SQUARE_SIZE // 8 + max(2, SQUARE_SIZE // 40)  # board edge -> panel (TURN_GAP + BORDER_WIDTH)
+PANEL_SPACING = SQUARE_SIZE // 10  # between the analysis box and the move list
 # Board and move list together are centred in the window
 BOARD_ORIGIN = ((WINDOW_WIDTH - (BOARD_PX + PANEL_GAP + PANEL_WIDTH)) // 2, (WINDOW_HEIGHT//2)-(BOARD_PX//2) )
 MOVE_FONT_SIZE = max(14, SQUARE_SIZE // 6)
@@ -550,14 +553,9 @@ class PlayerMenus:
             return
         if board.status() == "checkmate":
             evaluation = -math.inf if board.side_to_move == Piece.WHITE else math.inf
-        if isinstance(evaluation, (int, float)) and not isinstance(evaluation, bool):
-            if math.isinf(evaluation):
-                evaluation = "+\u221e" if evaluation > 0 else "-\u221e"  # +∞ / -∞
-            else:
-                evaluation = f"{evaluation:+.2f}"
         font = menu.font
         label = font.render("Eval", True, NUMBER_COLOUR)
-        value = font.render(str(evaluation), True, BUTTON_TEXT)
+        value = font.render(format_eval(evaluation), True, BUTTON_TEXT)  # "+1.00", "+∞"
         gap = EVAL_GAP
         y = menu.rect.top - gap - value.get_height() if above else menu.rect.bottom + gap
         value_rect = value.get_rect(topright=(menu.rect.right - menu.pad * 2, y))
@@ -586,12 +584,29 @@ def set_player(players: Players, colour: int, choice: str) -> None:
     print(f"\n{colour_name(colour)} is now played by {players.label(colour)}")
 
 
-def move_panel_rect() -> pygame.Rect:
-    """Where the move list goes: right of the board, from its second row to
-    the top of its last row (the player labels sit beside the first and last)."""
+def analysis_panel_rect(font: pygame.font.Font) -> pygame.Rect:
+    """Where the engine analysis box goes: right of the board, from its second
+    row down, as tall as the box needs for `font`."""
     ox, oy = BOARD_ORIGIN
     return pygame.Rect(ox + BOARD_PX + PANEL_GAP, oy + SQUARE_SIZE,
-                       PANEL_WIDTH, (BOARD_SIZE - 2) * SQUARE_SIZE)
+                       PANEL_WIDTH, AnalysisPanel.height_for(font))
+
+
+def move_panel_rect(font: pygame.font.Font, with_analysis: bool = False) -> pygame.Rect:
+    """Where the move list goes: right of the board, down to the top of its
+    last row (the player menus sit beside the first and last rows). It starts
+    at the board's second row, or under the analysis box when that's shown."""
+    ox, oy = BOARD_ORIGIN
+    top = oy + SQUARE_SIZE
+    if with_analysis:
+        top = analysis_panel_rect(font).bottom + PANEL_SPACING
+    return pygame.Rect(ox + BOARD_PX + PANEL_GAP, top,
+                       PANEL_WIDTH, oy + (BOARD_SIZE - 1) * SQUARE_SIZE - top)
+
+
+def engine_playing(players: Players) -> bool:
+    """Is either side played by an engine? (Only then is there analysis to show.)"""
+    return not (players.is_human(Piece.WHITE) and players.is_human(Piece.BLACK))
 
 
 def save_pgn(board: Board, players: Players, panel: MovePanel | None = None):
@@ -689,14 +704,17 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
     players.set(Piece.WHITE, white)
     players.set(Piece.BLACK, black)
     evals = EvalHistory()  # each engine's evaluation per position, for browsing
-    engine_runner = EngineRunner(evals)  # thinks for engine players in the background
+    analysis = AnalysisHistory()  # each engine's search info per position, for the analysis box
+    engine_runner = EngineRunner(evals, analysis)  # thinks for engine players in the background
 
     start_console(board, players)  # live Python prompt in the terminal (see CONSOLE.md)
 
     status_font = pygame.font.SysFont("dejavusans,arial,helvetica", STATUS_FONT_SIZE)
     move_font = pygame.font.SysFont("dejavusans,arial,helvetica", MOVE_FONT_SIZE)
     menus = PlayerMenus(move_font)  # who plays each side: Human or an engine
-    panel = MovePanel(move_panel_rect(), move_font)  # move list, back/forward, Save PGN, Flip Board, New Game
+    panel = MovePanel(move_panel_rect(move_font), move_font)  # move list, back/forward, Save PGN, Flip Board, New Game
+    analysis_panel = AnalysisPanel(analysis_panel_rect(move_font), move_font)  # engine depth, positions, time, best line
+    show_analysis = True  # the Show/Hide Analysis button
 
     drag: Drag | None = None  # the piece being dragged, if any
     promotion: PromotionChoice | None = None  # waiting for a promotion piece to be picked
@@ -704,6 +722,13 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
     running = True
     while running:
         poll_debug_request()  # stops here in pdb if debug() was typed in the console
+        # The analysis box shows only when an engine plays and it's switched on;
+        # otherwise the move list takes its original, full height and Save PGN
+        # its full width (no Show/Hide Analysis button with two humans)
+        with_engine = engine_playing(players)
+        analysis_shown = with_engine and show_analysis
+        panel.configure(move_panel_rect(move_font, analysis_shown),
+                        toggle=with_engine, analysis_on=show_analysis)
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
@@ -739,6 +764,8 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
                 action = panel.handle_event(event, board)
                 if action == "save":
                     save_pgn(board, players, panel)
+                elif action == "analysis":
+                    show_analysis = not show_analysis  # takes effect next frame
                 elif action == "flip":
                     drag = None
                     flip_board()
@@ -779,6 +806,8 @@ def main(white: str | None = None, black: str | None = None, game: PgnGame | Non
         draw_turn_indicator(screen, board)
         menus.draw(screen, board, players, evals, mouse)
         panel.draw(screen, board, mouse)
+        if analysis_shown:
+            analysis_panel.draw(screen, board, analysis)
         draw_game_highlights(screen, board)
         if drag:
             draw_drag_highlights(screen, drag, mouse)
