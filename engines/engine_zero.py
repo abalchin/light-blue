@@ -162,6 +162,15 @@ def capture_order(board: Board, move: Move) -> tuple[int, int]:
     return victim, -attacker
 
 
+def order_moves(board: Board, moves) -> list[Move]:
+    """The moves with captures first (best captures first, see capture_order),
+    then the rest in their original order. Alpha-beta gives the same result in
+    any order, but prunes far more when good moves come first."""
+    captures = [m for m in moves if is_capture(board, m)]
+    captures.sort(key=lambda m: capture_order(board, m), reverse=True)
+    return captures + [m for m in moves if not is_capture(board, m)]
+
+
 def quiescence(board: Board, alpha: float, beta: float, info: SearchInfo | None = None):
     """Search captures only, until the position is quiet, then evaluate.
 
@@ -224,7 +233,8 @@ def search(board: Board, depth: int, alpha: int, beta: int,
         # capture just before the horizon can't hide its recapture.
         return quiescence(board, alpha, beta, info)
 
-    for move in moves:
+    # Captures first: good moves early make alpha-beta prune much more
+    for move in order_moves(board, moves):
         # The best line after this move, if we're collecting lines
         reply_line = [] if line is not None else None
 
@@ -290,6 +300,9 @@ class Engine:
 
         moves = list(board.legal_moves())
         self.rng.shuffle(moves)
+        # Captures first, for faster pruning (the sort keeps the shuffled order
+        # among the rest, so equal moves are still picked at random)
+        moves = order_moves(board, moves)
 
         depth = 4  # plies to look ahead, counting our own move
         start = time.perf_counter()

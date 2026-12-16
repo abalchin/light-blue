@@ -451,6 +451,14 @@ The rules an engine can rely on:
   the minimum (its one move, no evaluation). Engine Zero's `search()` takes
   optional `line` (filled with the best line found) and `info` (counts
   positions). Collecting them costs about 2% of search time.
+- Engine Zero's search ends in a **quiescence search**: when `depth` runs
+  out it keeps following captures (and promotions) until the position is quiet,
+  with the option to "stand pat", before evaluating. Without it, a capture on
+  the last ply looked like won material because the recapture was past the
+  horizon (e.g. `+1.00` after 5...Qe7 from 6. Ng5 ... 7. Nxh7). Moves are
+  ordered **captures first** (most valuable victim, least valuable attacker),
+  which keeps it fast: depth 4 with quiescence is quicker than depth 4 was
+  without it.
 - The window keeps every evaluation an engine makes, stored by position, as
   soon as it has finished thinking. Browsing back through the game (← / →,
   Home / End, the move list) shows each engine's evaluation **of the position
