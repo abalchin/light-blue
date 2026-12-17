@@ -144,14 +144,16 @@ def evaluation(board: Board) -> int:
     return evaluation * perspective
 
 def is_capture(board: Board, move: Move) -> bool:
-    """Does `move` change the material: a capture, en passant or a promotion?"""
-    return board.squares[move.target] != 0 or move.flag == Move.EN_PASSANT or move.is_promotion
+    """Does `move` capture a piece (including en passant)? Promotions are not
+    counted here: check move.is_promotion for those."""
+    return board.squares[move.target] != 0 or move.flag == Move.EN_PASSANT
 
 
 def capture_order(board: Board, move: Move) -> tuple[int, int]:
     """Sort key to try captures in a good order: the most valuable piece
     captured first, and of those, the least valuable capturing piece first
     (so-called MVV-LVA). Good captures first make alpha-beta prune more."""
+
     captured = board.squares[move.target]
     victim = PIECE_VALUES.get(Piece.piece_type(captured), 0)
     if move.flag == Move.EN_PASSANT:
@@ -163,16 +165,26 @@ def capture_order(board: Board, move: Move) -> tuple[int, int]:
 
 
 def order_moves(board: Board, moves) -> list[Move]:
-    """The moves with captures first (best captures first, see capture_order),
-    then the rest in their original order. Alpha-beta gives the same result in
-    any order, but prunes far more when good moves come first."""
-    captures = [m for m in moves if is_capture(board, m)]
+    """Captures first (best first, see capture_order), then promotions, then
+    the rest in their original order. One pass: each move is checked once and
+    goes into exactly one group, so nothing is searched twice."""
+    captures, promotions, rest = [], [], []
+    for m in moves:
+        if is_capture(board, m):
+            captures.append(m)
+        elif m.is_promotion:
+            promotions.append(m)
+        else:
+            rest.append(m)
+
     captures.sort(key=lambda m: capture_order(board, m), reverse=True)
-    return captures + [m for m in moves if not is_capture(board, m)]
+
+    return captures + promotions + rest
 
 
 def quiescence(board: Board, alpha: float, beta: float, info: SearchInfo | None = None):
-    """Search captures only, until the position is quiet, then evaluate.
+    """Search captures and promotions only, until the position is quiet, then
+    evaluate.
 
     search() calls this instead of evaluation() when its depth runs out. Without
     it, a capture on the last move searched counts as won material even if it
@@ -193,8 +205,12 @@ def quiescence(board: Board, alpha: float, beta: float, info: SearchInfo | None 
         return beta  # already too good: the opponent won't allow this position
     alpha = max(alpha, stand_pat)
 
-    captures = sorted((m for m in moves if is_capture(board, m)),
+    # Captures and promotions: the moves that change the material. A pawn
+    # queening just past the horizon would otherwise go unseen. capture_order
+    # counts a promotion as winning a queen, so promotions sort near the top.
+    captures = sorted((m for m in moves if is_capture(board, m) or m.is_promotion),
                       key=lambda m: capture_order(board, m), reverse=True)
+
     for move in captures:
         if info is not None:
             info.nodes += 1
@@ -337,7 +353,5 @@ class Engine:
         info.time = time.perf_counter() - start
         info.lines = [(self.eval, best_line)]
         self.info = info
-
-        print(self.score)
 
         return best_move
