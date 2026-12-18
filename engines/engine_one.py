@@ -1,5 +1,6 @@
 """Engine One:
-    Has a basic understanding of how to play chess.
+    Has a basic understanding of how to play chess. Better than random.
+    Understands basic endgame objectives
 """
 # Standard library imports go first, as usual.
 import math
@@ -29,7 +30,8 @@ def count_material(board: Board, colour: int) -> float:
     for piece_name, value in PIECE_VALUES.items():
         num_pieces = len(pieces[colour | piece_name])
         material += num_pieces * value
-        num += num_pieces
+        if not piece_name==Piece.PAWN:
+            num += num_pieces
 
     return num, round(material/100, 3)
 
@@ -49,7 +51,7 @@ def mop_up(board: Board, us: int, them: int,
         return 0.0
 
     # 0 with 10+ pieces (kings not counted) on the board, rising to 1 with none
-    endgame_weight = max(0.0, 1-material_num/10)
+    endgame_weight = max(0.0, 1-material_num/6)
     if endgame_weight == 0.0:
         return 0.0
 

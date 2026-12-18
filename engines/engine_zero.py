@@ -1,9 +1,6 @@
-"""Random engine: plays a uniformly random legal move.
+"""Engine Zero:
+    Has a basic understanding of how to play chess. Better than random.
 
-This is the first engine, and also the template for new ones. To make a new
-engine, copy this file within engines/ (e.g. engines/my_engine.py), change
-`name`, and rewrite `choose_move`. Nothing else in the project needs to change:
-the game finds every .py file in engines/ automatically.
 
 -------------------------------------------------------------------------------
 THE ENGINE CONTRACT
