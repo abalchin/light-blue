@@ -37,7 +37,9 @@ def format_eval(value) -> str:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if math.isinf(value):
             return "+∞" if value > 0 else "-∞"
-        return f"{value:+.2f}"
+        # Round first, then "+ 0.0" turns a negative zero into +0.0: Black's
+        # eval is -score, and -0.0 (or -0.001) would otherwise show as "-0.00".
+        return f"{round(value, 2) + 0.0:+.2f}"
     return str(value)
 
 

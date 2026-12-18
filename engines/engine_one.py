@@ -1,103 +1,6 @@
-"""Random engine: plays a uniformly random legal move.
-
-This is the first engine, and also the template for new ones. To make a new
-engine, copy this file within engines/ (e.g. engines/my_engine.py), change
-`name`, and rewrite `choose_move`. Nothing else in the project needs to change:
-the game finds every .py file in engines/ automatically.
-
--------------------------------------------------------------------------------
-THE ENGINE CONTRACT
--------------------------------------------------------------------------------
-An engine file must define a class called `Engine` with:
-
-    name: str                         shown in the window and in match results
-    choose_move(board) -> Move        given the position, return the move to play
-
-That's all. The class is created with no arguments: Engine().
-
-`choose_move` is only called when it is this engine's turn and the game is not
-over, so there is always at least one legal move. The move you return must be
-one of board.legal_moves(): anything else is rejected, the error is printed in
-the terminal, and that side goes back to being played by a human.
-
--------------------------------------------------------------------------------
-WHAT YOU CAN DO WITH THE BOARD
--------------------------------------------------------------------------------
-`board` is a private COPY of the game, so you're free to play moves on it and
-take them back while searching. The real game is never affected.
-
-    board.legal_moves()       list[Move] for the side to move (cached per position)
-    board.side_to_move        Piece.WHITE or Piece.BLACK: the side you're playing
-    board.make_move(move)     play a move on the copy...
-    board.unmake_move()       ...and take it back again (always pair these up)
-    board.in_check()          is the side to move in check?
-    board.status()            'playing', 'checkmate', 'stalemate', 'fifty-move rule',
-                              'threefold repetition', 'insufficient material'
-    board.squares             list of 64 ints; index 0 = a1, 63 = h8
-    board[square]             same, by index (28) or name ("e4")
-    board.move_history        moves played so far in the game, oldest first
-    board.to_fen()            the position as a FEN string
-    board.pieces[piece]       set of squares holding that piece, e.g.
-                              board.pieces[Piece.WHITE | Piece.KNIGHT] -> {1, 6}
-                              (read only: make_move keeps it up to date)
-    board.hash                64-bit number identifying the position (Zobrist);
-                              equal positions have equal hashes. Handy as a
-                              key for remembering positions you've searched.
-
-From piece.py, for evaluation:
-
-    attacked_squares(board, colour)   bitmask of squares colour attacks;
-                                      square n is attacked if mask >> n & 1
-
-Pieces are ints (see piece.py):
-
-    Piece.piece_type(p)       Piece.KING, PAWN, KNIGHT, BISHOP, ROOK, QUEEN (or NONE)
-    Piece.colour(p)           Piece.WHITE or Piece.BLACK
-    Piece.is_colour(p, c)     True if piece p is colour c
-
-A Move is a small tuple (see piece.py):
-
-    move.start, move.target   square indices
-    move.flag                 Move.NORMAL, CASTLE, EN_PASSANT, DOUBLE_PAWN_PUSH,
-                              PROMOTE_QUEEN / _ROOK / _BISHOP / _KNIGHT
-    move.is_promotion         True for promotions
-    move.uci()                text form, e.g. "e2e4", "e7e8q"
-
--------------------------------------------------------------------------------
-TRYING AN ENGINE
--------------------------------------------------------------------------------
-In the window, click the player menu beside the board ("Black   Human") and
-pick your engine: every .py file in engines/ is listed. Choosing it loads the
-file fresh, so after editing your engine just pick it again.
-
-From the terminal, choose who plays each side when the game starts:
-
-    python main.py --black random_engine        you play White against it
-    python main.py --white random_engine --black random_engine   watch it play itself
-
-Or switch at any time from the console (>>>) while the game is running:
-
-    engines()                         list the engines in engines/
-    play("random_engine", "black")    let an engine play Black
-    human("black")                    take Black back yourself
-    match("random_engine", "random_engine", games=20)
-                                      play games without the window, print results
-
-play() re-reads the engine's file each time, so you can edit your engine and
-try the new version without restarting the game.
-
--------------------------------------------------------------------------------
-DEBUGGING
--------------------------------------------------------------------------------
-- print() output appears in the terminal.
-- A breakpoint() inside choose_move stops in pdb at the console, with the
-  engine's board and variables available (p board.to_fen(), l, n, c ...).
-- If choose_move raises an error, the traceback is printed in the terminal and
-  the game hands that side back to a human instead of crashing.
-- choose_move runs in a background thread, so the window stays responsive
-  while the engine thinks, however long it takes.
+"""Engine One:
+    Has a basic understanding of how to play chess.
 """
-
 # Standard library imports go first, as usual.
 import math
 import random
@@ -130,27 +33,27 @@ def count_material(board: Board, colour: int) -> float:
 
     return num, round(material/100, 3)
 
-def evaluation(board: Board) -> int:
-    """Score the position on `board` from the point of view of the side to
-    move: positive = good for board.side_to_move, negative = good for the
-    opponent. (So count_material should return the side to move's material
-    minus the opponent's.)"""
+def mop_up(board: Board, us: int, them: int,
+           my_material: float, their_material: float, material_num: int) -> float:
+    """Endgame bonus for `us` when clearly winning: push their king to the edge
+    of the board and bring our king close, to help checkmate. In pawns, like
+    the material.
 
-    us = board.side_to_move
-    them = Piece.opponent(us)
+    Only given when `us` is at least 2 pawns ahead in material, so the losing
+    side is never rewarded for walking its king towards the winning one. Grows
+    as pieces come off (endgame_weight), so when ahead, trading down is good.
+    """
+    # Are we clearly winning? (Material, not the number of pieces: a rook down
+    # for a pawn is losing, whatever the piece count.)
+    if my_material < their_material + 2:
+        return 0.0
 
-    my_num, my_material = count_material(board, us)
-    their_num, their_material = count_material(board, them)
-
-    material_eval = my_material - their_material
-    material_num = my_num + their_num
-
-    # Endgame measures
-    endgame_bonus = 0 
+    # 0 with 10+ pieces (kings not counted) on the board, rising to 1 with none
     endgame_weight = max(0.0, 1-material_num/10)
-    # Are we losing endgame
-    if their_num > my_num + 2:
-        endgame_weight = 0.0
+    if endgame_weight == 0.0:
+        return 0.0
+
+    endgame_bonus = 0
 
     # Push their king to the side of the board
     their_king = next(iter(board.pieces[them | Piece.KING]))
@@ -162,7 +65,7 @@ def evaluation(board: Board) -> int:
     endgame_bonus += their_king_dist_from_center
 
     # Get our king close to help checkmate
-    my_king = next(iter(board.pieces[us| Piece.KING]))
+    my_king = next(iter(board.pieces[us | Piece.KING]))
     my_king_file, my_king_rank = my_king % 8, my_king // 8
 
     dist_between_kings_file = abs(my_king_file - their_king_file)
@@ -171,7 +74,35 @@ def evaluation(board: Board) -> int:
 
     endgame_bonus += 14-dist_between_kings
 
-    eval = material_eval + (10*endgame_weight*endgame_bonus)
+    # 0.1 pawns per step, since material is in pawns (a rook is 5.0). At most
+    # about 2 pawns, so it can steer the king but never outweighs material.
+    return 0.1*endgame_weight*endgame_bonus
+
+
+def evaluation(board: Board) -> float:
+    """Score the position on `board` from the point of view of the side to
+    move, in pawns: positive = good for board.side_to_move, negative = good
+    for the opponent.
+
+    Symmetric: each side's endgame bonus is counted (ours added, theirs
+    subtracted), so the same position gets the same score whichever side is
+    to move, just with the sign flipped. Search relies on that."""
+
+    us = board.side_to_move
+    them = Piece.opponent(us)
+
+    my_num, my_material = count_material(board, us)
+    their_num, their_material = count_material(board, them)
+
+    material_eval = my_material - their_material
+    material_num = my_num + their_num
+
+    # Endgame measures: at most one of these is non-zero (only the side
+    # that is 2+ pawns ahead gets a bonus)
+    my_bonus = mop_up(board, us, them, my_material, their_material, material_num)
+    their_bonus = mop_up(board, them, us, their_material, my_material, material_num)
+
+    eval = material_eval + my_bonus - their_bonus
 
     return eval
 
